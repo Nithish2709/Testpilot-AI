@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TestPilot AI — Development Execution Plan</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&family=Source+Serif+4:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+  /* ===== Design tokens (per frontend-design skill) =====
+     Subject: TestPilot AI — autonomous multi-agent testing platform.
+     Direction: "Test bench" — engineering notebook paper, signal trace hero,
+     evidence-first layout. One motion moment only (signal draw-on-load).
+     No generic SaaS-kit defaults: no rounded identical cards, no soft shadows,
+     no gradient washes, no ALL-CAPS labels, no tracked-out text.              */
+  :root {
+    --paper: #FAF9F6;
+    --ink: #1C1917;
+    --muted: #6E655B;
+    --signal: #1D4ED8;
+    --signal-dim: rgba(29, 78, 216, 0.12);
+    --alert: #B45309;
+    --surface: #FFFFFF;
+    --border: #C9C2B8;
+    --border-weak: #EFEADD;
+    --focus: #1D4ED8;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html {
+    /* Respect reduced motion: disable the draw-on-load animation. */
+    scroll-behavior: smooth;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .trace path { stroke-dasharray: none !important; stroke-dashoffset: 0 !important; animation: none !important; }
+  }
+
+  body {
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background-color: var(--paper);
+    color: var(--ink);
+    line-height: 1.62;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a { color: var(--signal); text-decoration: none; border-bottom: 1px solid var(--border-weak); }
+  a:hover { border-bottom-color: var(--signal); }
+
+  /* Visible keyboard focus — quality floor, not an announcement. */
+  :focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  /* ===== Layout =====
+     Single column, left-aligned. Sections separated by whitespace + 1px rules,
+     never chopped into identical rounded cards.                              */
+  .wrap {
+    max-width: 860px;            /* keeps body measure under ~80 characters */
+    margin: 0 auto;
+    padding: 48px 20px 96px;
+  }
+
+  nav {
+    display: flex;
+    gap: 16px;
+    margin-bottom: 40px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+    font-size: 0.875rem;
+    font-family: "JetBrains Mono", monospace;
+  }
+  nav a { color: var(--muted); border: none; padding: 4px 8px; border-radius: 4px; }
+  nav a:hover { background: var(--border-weak); color: var(--ink); }
+
+  /* ===== Hero — the one motion moment =====
+     The signal trace is the characteristic thing in this subject's world:
+     the live waveform of concurrent test execution. It draws once on load.   */
+  .hero {
+    margin-bottom: 56px;
+    position: relative;
+  }
+
+  .signal-wrap {
+    width: 100%;
+    height: 150px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    margin-bottom: 20px;
+    overflow: hidden;
+    display: block;
+  }
+
+  .hero h1 {
+    font-family: "Source Serif 4", Georgia, serif;
+    font-size: clamp(1.75rem, 3.2vw, 2.25rem);
+    font-weight: 800;
+    line-height: 1.15;
+    letter-spacing: -0.01em;
+    margin-bottom: 10px;
+    color: var(--ink);
+  }
+
+  .hero p {
+    font-size: 1rem;
+    color: var(--muted);
+    max-width: 72ch;
+  }
+
+  .hero .note {
+    margin-top: 16px;
+    padding: 12px 16px;
+    border-left: 3px solid var(--signal);
+    background: var(--signal-dim);
+    color: var(--ink);
+    font-size: 0.9rem;
+    max-width: 72ch;
+  }
+
+  /* ===== Type scale =====
+     Serif for headlines (type as visual element), sans for body, mono for data. */
+  h2 {
+    font-family: "Source Serif 4", Georgia, serif;
+    font-size: 1.35rem;
+    font-weight: 600;
+    line-height: 1.3;
+    margin: 44px 0 12px;
+    color: var(--ink);
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  h3 {
+    font-family: "Inter", sans-serif;
+    font-size: 1rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    margin: 24px 0 8px;
+    color: var(--ink);
+  }
+
+  p, li { max-width: 72ch; }
+
+  .lead {
+    font-size: 1rem;
+    color: var(--muted);
+    margin-bottom: 16px;
+  }
+
+  small, .caption {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 0.825rem;
+    color: var(--muted);
+  }
+
+  /* ===== Structural devices encode information, never decorate ===== */
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--muted);
+    background: var(--surface);
+    margin-right: 6px;
+    margin-bottom: 4px;
+  }
+  .badge.signal { border-color: var(--signal); color: var(--signal); }
+
+  .callout {
+    margin: 20px 0;
+    padding: 16px 20px;
+    border-left: 3px solid var(--signal);
+    background: var(--signal-dim);
+    font-size: 0.925rem;
+    color: var(--ink);
+    max-width: 72ch;
+  }
+  .callout.alert { border-left-color: var(--alert); background: rgba(180, 83, 9, 0.1); }
+
+  /* ===== Tables =====
+     1px structural borders. No rounded identical cards, no soft shadows.       */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.875rem;
+    margin: 14px 0 26px;
+    text-align: left;
+  }
+  th {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    text-transform: uppercase;   /* column header only — structural, not a label chrome */
+    padding: 10px 12px;
+    border-bottom: 2px solid var(--ink);
+    border-top: 1px solid var(--border);
+  }
+  td {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border-weak);
+    color: var(--ink);
+    vertical-align: top;
+  }
+  tr:last-child td { border-bottom: none; }
+  tr:hover td { background: var(--border-weak); }
+
+  .row-total { font-weight: 600; background: var(--border-weak); }
+
+  /* ===== Stats — simple figures, not SaaS cards ===== */
+  .stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin: 26px 0 34px;
+    border: 1px solid var(--border);
+    padding: 16px 20px;
+    background: var(--surface);
+  }
+  .stat {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 150px;
+  }
+  .stat .num {
+    font-family: "Source Serif 4", Georgia, serif;
+    font-size: 1.75rem;
+    font-weight: 800;
+    line-height: 1.1;
+    color: var(--ink);
+  }
+  .stat .num.small { font-size: 1.25rem; }
+  .stat .lbl {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 0.7rem;
+    font-weight: 500;
+    letter-spacing: 0.03em;
+    color: var(--muted);
+    text-transform: uppercase;   /* table/stat label — structural, not eyebrow chrome */
+  }
+
+  /* ===== Routine / grid items — distinct widths, not identical cards ===== */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 12px;
+    margin: 16px 0;
+  }
+  .item {
+    border: 1px solid var(--border);
+    padding: 14px 16px;
+    background: var(--surface);
+    /* varied, not identical: width handled by grid, padding differs by role */
+  }
+  .item.narrow { padding: 10px 12px; }
+  .item.wide { grid-column: 1 / -1; padding: 18px 20px; }
+  .item.kicker {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: var(--signal);
+    text-transform: uppercase;
+    margin-bottom: 6px;
+    display: block;
+  }
+  .item h4 { font-family: "Source Serif 4", Georgia, serif; font-size: 1rem; font-weight: 600; margin-bottom: 4px; }
+  .item p { font-size: 0.85rem; color: var(--muted); margin: 0; max-width: none; }
+
+  /* ===== Progress tracker ===== */
+  .tracker {
+    border: 1px solid var(--border);
+    padding: 20px 22px;
+    background: var(--surface);
+    margin-top: 8px;
+  }
+  .tracker-head {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+  }
+  .tracker-head h3 { font-family: "Source Serif 4", Georgia, serif; font-size: 1.1rem; font-weight: 600; margin: 0; }
+  .progress {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-left: auto;
+  }
+  .bar-bg {
+    width: 150px;
+    height: 7px;
+    background: var(--border-weak);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--signal);
+    border-radius: 3px;
+    transition: width 0.4s ease;
+  }
+  .bar-count {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--signal);
+    min-width: 70px;
+  }
+  .tracker-list { display: grid; gap: 8px; }
+  .tracker-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-weak);
+    background: var(--surface);
+  }
+  .tracker-row.done { border-color: var(--alert); background: rgba(180, 83, 9, 0.06); }
+  .stage-num {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 0.7rem;
+    font-weight: 700;
+    color: #fff;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .tracker-row.done .stage-num { background: var(--alert); }
+  .stage-info { flex: 1; min-width: 0; }
+  .stage-name { font-size: 0.875rem; font-weight: 600; color: var(--ink); display: block; }
+  .stage-meta { font-family: "JetBrains Mono", monospace; font-size: 0.7rem; color: var(--muted); }
+  .status-select {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 0.72rem;
+    padding: 4px 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .status-select:focus-visible { outline-color: var(--focus); }
+
+  /* ===== Footer ===== */
+  .footer {
+    margin-top: 64px;
+    padding-top: 24px;
+    border-top: 1px solid var(--border);
+    font-size: 0.85rem;
+    color: var(--muted);
+    max-width: 72ch;
+  }
+
+  /* Buttons — named for what they do, sentence case, no arrow chrome. */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 16px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 0.875rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .btn:hover { border-color: var(--signal); color: var(--signal); }
+  .btn.primary {
+    background: var(--signal);
+    color: #fff;
+    border-color: var(--signal);
+  }
+  .btn.primary:hover { background: #1c43c2; border-color: #1c43c2; }
+
+  /* ===== Responsive ===== */
+  @media (max-width: 640px) {
+    .wrap { padding: 32px 16px 72px; }
+    .stats { gap: 10px; padding: 12px 16px; }
+    .stat .num { font-size: 1.4rem; }
+    .bar-bg { width: 120px; }
+    table { font-size: 0.8rem; }
+    th, td { padding: 8px 10px; font-size: 0.8rem; }
+  }
+</style>
+</head>
+<body>
+
+<div class="wrap">
+
+  <nav>
+    <a href="#">TestPilot AI</a>
+    <span style="color:#C9C2B8">/</span>
+    <a href="#execution">Execution plan</a>
+    <a href="#tracker">Progress tracker</a>
+  </nav>
+
+  <!-- ===== HERO — single motion moment: signal trace draws on load ===== -->
+  <header class="hero">
+    <div class="signal-wrap" aria-label="Live signal trace of concurrent test execution" role="img">
+      <svg width="100%" height="150" viewBox="0 0 900 150" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <!-- grid reference lines (structural, not decoration) -->
+        <line x1="0" y1="75" x2="900" y2="75" stroke="#EFEADD" stroke-width="1" />
+        <line x1="0" y1="30" x2="900" y2="30" stroke="#EFEADD" stroke-width="1" />
+        <line x1="0" y1="120" x2="900" y2="120" stroke="#EFEADD" stroke-width="1" />
+        <!-- signal trace: draws itself once on page load -->
+        <path class="trace"
+              d="M40,90 C120,30 200,150 280,90 C360,30 440,150 520,90 C600,30 680,150 760,90 C840,30 900,90 900,90"
+              stroke="var(--signal)" stroke-width="2.5" fill="none" stroke-linecap="round"
+              stroke-dasharray="1130" stroke-dashoffset="1130"
+              style="animation: drawTrace 1.2s ease-out forwards;" />
+        <!-- persona markers along the trace (evidence points) -->
+        <circle cx="280" cy="90" r="4" fill="var(--alert)" />
+        <circle cx="520" cy="90" r="4" fill="var(--alert)" />
+        <circle cx="760" cy="90" r="4" fill="var(--alert)" />
+      </svg>
+    </div>
+
+    <h1>TestPilot AI — Personalized Development Execution Plan</h1>
+    <p>We will plan TestPilot AI as a solo-developed, production-oriented software product, with a consistent working schedule of one hour per day, five days per week.</p>
+    <div class="note">
+      <strong>Important adjustment:</strong> Our earlier sixteen-to-eighteen-week timeline assumed a much higher development capacity. With only five hours per week, we use a realistic schedule rather than rushing the architecture or implementation.
+    </div>
+  </header>
+
+  <!-- ===== KEY METRICS — figures, not cards ===== -->
+  <h2 id="metrics">Key metrics</h2>
+  <p class="lead">The schedule reflects a five-hour weekly capacity across roughly one year of planned execution, plus contingency.</p>
+  <div class="stats">
+    <div class="stat">
+      <span class="num small">5</span><span class="lbl">hrs per week</span>
+    </div>
+    <div class="stat">
+      <span class="num">1</span><span class="lbl">developer</span>
+    </div>
+    <div class="stat">
+      <span class="num">50</span><span class="lbl">working weeks planned</span>
+    </div>
+    <div class="stat">
+      <span class="num">54</span><span class="lbl">weeks incl. contingency</span>
+    </div>
+    <div class="stat">
+      <span class="num small">10&ndash;500</span><span class="lbl">target virtual users</span>
+    </div>
+  </div>
+
+  <div class="callout">
+    Target completion: approximately twelve to thirteen months, assuming five consistent one-hour sessions each week. Actual completion depends on technical complexity and available resources.
+  </div>
+
+  <!-- ===== SECTION 1: TIMELINE ===== -->
+  <section id="timeline">
+    <h2>1. Revised stage timeline</h2>
+    <p class="lead">We retain all ten stages, but extend their durations to support proper design, implementation, security, and validation.</p>
+    <table>
+      <thead>
+        <tr><th style="width:14%">Stage</th><th>Name</th><th style="width:26%">Duration</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><span class="badge signal">1</span></td><td>Requirements engineering</td><td>1 week</td></tr>
+        <tr><td><span class="badge signal">2</span></td><td>Use case design</td><td>2 weeks</td></tr>
+        <tr><td><span class="badge signal">3</span></td><td>Software architecture design</td><td>3 weeks</td></tr>
+        <tr><td><span class="badge signal">4</span></td><td>UML design</td><td>3 weeks</td></tr>
+        <tr><td><span class="badge signal">5</span></td><td>Database design</td><td>2 weeks</td></tr>
+        <tr><td><span class="badge signal">6</span></td><td>Module-level design</td><td>4 weeks</td></tr>
+        <tr><td><span class="badge signal">7</span></td><td>API design</td><td>2 weeks</td></tr>
+        <tr><td><span class="badge signal">8</span></td><td>UI/UX design</td><td>2 weeks</td></tr>
+        <tr><td><span class="badge signal">9</span></td><td>System design</td><td>4 weeks</td></tr>
+        <tr><td><span class="badge signal">10</span></td><td>Implementation and validation</td><td>27 weeks</td></tr>
+        <tr class="row-total"><td>Total</td><td>Planned execution</td><td>50 weeks</td></tr>
+        <tr><td></td><td>Buffer &mdash; contingency and rework</td><td>4 weeks</td></tr>
+        <tr class="row-total"><td>Final</td><td>Total schedule</td><td>54 weeks</td></tr>
+      </tbody>
+    </table>
+    <div class="callout">
+      The extra time is intentional. We want a well-designed product, not just something that works in a demonstration.
+    </div>
+  </section>
+
+  <!-- ===== SECTION 2: EXECUTION PLAN ===== -->
+  <section id="execution">
+    <h2>2. Detailed stage execution plan</h2>
+
+    <h3>Phase A &mdash; software design <span style="color:var(--signal);font-weight:500">(weeks 1&ndash;19)</span></h3>
+    <p>Before writing the application, we should be able to explain how every major part of TestPilot AI works.</p>
+    <table>
+      <thead>
+        <tr><th style="width:22%">Stage</th><th>Weekly execution</th><th style="width:30%">Expected deliverable</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>1. Requirements</strong></td><td>Review objectives, functional and non-functional requirements, scope, and constraints</td><td>Approved SRS</td></tr>
+        <tr><td><strong>2. Use cases</strong></td><td>Actors, use cases, relationships, descriptions, and diagram</td><td>Use case documentation</td></tr>
+        <tr><td><strong>3. Architecture</strong></td><td>Modules, responsibilities, dependencies, and components</td><td>Software architecture</td></tr>
+        <tr><td><strong>4. UML</strong></td><td>Class, sequence, activity, and component diagrams</td><td>UML documentation</td></tr>
+        <tr><td><strong>5. Database</strong></td><td>Entities, attributes, normalization, relationships, and ERD</td><td>Database specification</td></tr>
+        <tr><td><strong>6. Module design</strong></td><td>Seven agents, simulation, validation, and reporting</td><td>Module specifications</td></tr>
+        <tr><td><strong>7. API design</strong></td><td>Endpoints, schemas, authentication, and error handling</td><td>API specification</td></tr>
+        <tr><td><strong>8. UI/UX</strong></td><td>Wireframes, dashboard, configuration, and reports</td><td>UI/UX prototype</td></tr>
+      </tbody>
+    </table>
+
+    <h3>Phase B &mdash; system design <span style="color:var(--signal);font-weight:500">(weeks 20&ndash;23)</span></h3>
+    <p>Finalized infrastructure and deployment architecture.</p>
+    <table>
+      <thead>
+        <tr><th style="width:14%">Week</th><th>Main tasks</th><th style="width:30%">Deliverable</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><span class="badge signal">20</span></td><td>Deployment architecture and service communication</td><td>Architecture diagram</td></tr>
+        <tr><td><span class="badge signal">21</span></td><td>Background workers, Redis, Celery, and execution management</td><td>Worker design</td></tr>
+        <tr><td><span class="badge signal">22</span></td><td>Scaling, distributed load testing, and resource planning</td><td>Scalability design</td></tr>
+        <tr><td><span class="badge signal">23</span></td><td>Security, monitoring, isolation, and deployment</td><td>Final system design</td></tr>
+      </tbody>
+    </table>
+
+    <h3>Phase C &mdash; implementation and validation <span style="color:var(--signal);font-weight:500">(weeks 24&ndash;50)</span></h3>
+    <p>We implement the system incrementally, substage by substage.</p>
+    <table>
+      <thead>
+        <tr><th style="width:26%">Substage</th><th style="width:14%">Duration</th><th>Development tasks</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>10A &mdash; Foundation</strong></td><td>3 weeks</td><td>GitHub, FastAPI, React, PostgreSQL, authentication</td></tr>
+        <tr><td><strong>10B &mdash; Project management</strong></td><td>2 weeks</td><td>Projects, target URLs, requirements, and configurations</td></tr>
+        <tr><td><strong>10C &mdash; AI intelligence</strong></td><td>4 weeks</td><td>Requirement analyzer, explorer, persona, and workflow agents</td></tr>
+        <tr><td><strong>10D &mdash; Simulation engine</strong></td><td>4 weeks</td><td>Locust, user distribution, workload scheduling, and metrics</td></tr>
+        <tr><td><strong>10E &mdash; Browser testing</strong></td><td>3 weeks</td><td>Playwright, browser sessions, assertions, and screenshots</td></tr>
+        <tr><td><strong>10F &mdash; Validation</strong></td><td>3 weeks</td><td>Functional testing, concurrency scenarios, and performance analysis</td></tr>
+        <tr><td><strong>10G &mdash; Results &amp; reporting</strong></td><td>2 weeks</td><td>Result analyzer, defect records, HTML/PDF reports</td></tr>
+        <tr><td><strong>10H &mdash; Production hardening</strong></td><td>3 weeks</td><td>Security, isolation, error handling, and resource limits</td></tr>
+        <tr class="row-total"><td><strong>10I &mdash; Integration &amp; deployment</strong></td><td>3 weeks</td><td>End-to-end testing, deployment, and final validation</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- ===== SECTION 3: WORKING ROUTINE ===== -->
+  <section id="routine">
+    <h2>3. How we will use each working week</h2>
+    <p class="lead">With only five hours per week, every session must have a clear, isolated purpose.</p>
+    <div class="grid">
+      <div class="item narrow">
+        <span class="kicker">monday</span>
+        <h4>Understand</h4>
+        <p>Understand the task, requirements, and core concepts. <span class="caption">1 hour</span></p>
+      </div>
+      <div class="item narrow">
+        <span class="kicker">tuesday</span>
+        <h4>Design</h4>
+        <p>Prepare diagrams, specifications, or architecture. <span class="caption">1 hour</span></p>
+      </div>
+      <div class="item narrow">
+        <span class="kicker">wednesday</span>
+        <h4>Develop</h4>
+        <p>Implement or document the assigned task. <span class="caption">1 hour</span></p>
+      </div>
+      <div class="item narrow">
+        <span class="kicker">thursday</span>
+        <h4>Validate</h4>
+        <p>Review, test, and correct mistakes. <span class="caption">1 hour</span></p>
+      </div>
+      <div class="item wide">
+        <span class="kicker">friday</span>
+        <h4>Finalize</h4>
+        <p>Finalize deliverables, update GitHub, and record progress. <span class="caption">1 hour</span></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== SECTION 4: MILESTONES ===== -->
+  <section id="milestones">
+    <h2>4. Project milestones and approval gates</h2>
+    <p class="lead">We will not move forward just because a calendar week has ended; each gate must be met.</p>
+    <table>
+      <thead>
+        <tr><th style="width:30%">Milestone</th><th>Approval condition</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>M1 &mdash; Requirements</strong></td><td>SRS approved</td></tr>
+        <tr><td><strong>M2 &mdash; Use cases</strong></td><td>All important actors and use cases documented</td></tr>
+        <tr><td><strong>M3 &mdash; Architecture</strong></td><td>All modules and responsibilities defined</td></tr>
+        <tr><td><strong>M4 &mdash; UML</strong></td><td>Diagrams reviewed</td></tr>
+        <tr><td><strong>M5 &mdash; Database</strong></td><td>ERD and schema approved</td></tr>
+        <tr><td><strong>M6 &mdash; Module design</strong></td><td>Agent and service specifications completed</td></tr>
+        <tr><td><strong>M7 &mdash; API</strong></td><td>API contracts documented</td></tr>
+        <tr><td><strong>M8 &mdash; UI/UX</strong></td><td>Main screens and user journeys approved</td></tr>
+        <tr><td><strong>M9 &mdash; System design</strong></td><td>Infrastructure and security architecture approved</td></tr>
+        <tr class="row-total"><td><strong>M10 &mdash; MVP</strong></td><td>End-to-end application successfully validated</td></tr>
+      </tbody>
+    </table>
+    <div class="callout alert">
+      <strong>Production-quality principle:</strong> Every important feature should have a requirement, an implementation, a test case, and evidence of successful validation.
+    </div>
+  </section>
+
+  <!-- ===== SECTION 5: PRODUCTION READINESS ===== -->
+  <section id="readiness">
+    <h2>5. Production-readiness requirements</h2>
+    <p class="lead">These receive special attention during architecture and development cycles.</p>
+    <div class="grid">
+      <div class="item">
+        <span class="kicker">security</span>
+        <h4>SSRF prevention &amp; credential encryption</h4>
+        <p>Strict authorization boundaries; encrypted stored credentials.</p>
+      </div>
+      <div class="item">
+        <span class="kicker">reliability</span>
+        <h4>Job recovery &amp; retries</h4>
+        <p>Persistent execution results and fault-tolerant error handling.</p>
+      </div>
+      <div class="item">
+        <span class="kicker">scalability</span>
+        <h4>Configurable load</h4>
+        <p>10&ndash;500 virtual users, with real capacity established through benchmarking.</p>
+      </div>
+      <div class="item">
+        <span class="kicker">isolation</span>
+        <h4>Sandboxed executions</h4>
+        <p>Each testing project and test run completely isolated.</p>
+      </div>
+      <div class="item">
+        <span class="kicker">observability</span>
+        <h4>Structured logs &amp; metrics</h4>
+        <p>Real-time execution monitoring.</p>
+      </div>
+      <div class="item wide">
+        <span class="kicker">accuracy</span>
+        <h4>Evidence-backed defects</h4>
+        <p>AI-generated defect explanations must always be backed by actual test evidence&mdash;no hallucinated bugs.</p>
+      </div>
+    </div>
+    <p style="font-size:0.9rem;color:var(--muted);margin-top:14px;">
+      Our first release targets a production-oriented MVP. Advanced distributed execution and enterprise-level capabilities can be separate subsequent releases.
+    </p>
+  </section>
+
+  <!-- ===== SECTION 6: TRACKER ===== -->
+  <section id="tracker">
+    <h2>6. Project progress tracker</h2>
+    <div class="tracker">
+      <div class="tracker-head">
+        <h3>Master stage tracker</h3>
+        <div class="progress">
+          <div class="bar-bg"><div class="bar-fill" id="barFill"></div></div>
+          <span class="bar-count" id="barCount">0/10 completed</span>
+        </div>
+      </div>
+      <div class="tracker-list" id="trackerList">
+        <div class="tracker-row done">
+          <div class="stage-num">1</div>
+          <div class="stage-info">
+            <span class="stage-name">Stage 1: Requirements engineering</span>
+            <span class="stage-meta">1 week &middot; completed</span>
+          </div>
+          <select class="status-select" data-stage="1" onchange="updateProgress(this)"> <option value="completed" selected>Completed</option> <option value="not-started">Not started</option> <option value="in-progress">In progress</option> </select>
+        </div>
+        <div class="tracker-row">
+          <div class="stage-num">2</div>
+          <div class="stage-info">
+            <span class="stage-name">Stage 2: Use case design</span>
+            <span class="stage-meta">2 weeks</span>
+          </div>
+          <select class="status-select" data-stage="2" onchange="updateProgress(this)"> <option value="not-started" selected>Not started</option> <option value="in-progress">In progress</option> <option value="completed">Completed</option> </select>
+        </div>
+        <div class="tracker-row">
+          <div class="stage-num">3</div>
+          <div class="stage-info">
+            <span class="stage-name">Stage 3: Software architecture</span>
+            <span class="stage-meta">3 weeks</span>
+          </div>
+          <select class="status-select" data-stage="3" onchange="updateProgress(this)"> <option value="not-started" selected>Not started</option> <option value="in-progress">In progress</option> <option value="completed">Completed</option> </select>
+        </div>
+        <div class="tracker-row">
+          <div class="stage-num">4</div>
+          <div class="stage-info">
+            <span class="stage-name">Stage 4: UML design</span>
+            <span class="stage-meta">3 weeks</span>
+          </div>
+          <select class="status-select" data-stage="4" onchange="updateProgress(this)"> <option value="not-started" selected>Not started</option> <option value="in-progress">In progress</option> <option value="completed">Completed</option> </select>
+        </div>
+        <div class="tracker-row">
+          <div class="stage-num">5</div>
+          <div class="stage-info">
+            <span class="stage-name">Stage 5: Database design</span>
+            <span class="stage-meta">2 weeks</span>
+          </div>
+          <select class="status-select" data-stage="5" onchange="updateProgress(this)"> <option value="not-started" selected>Not started</option> <option value="in-progress">In progress</option> <option value="completed">Completed</option> </select>
+        </div>
+        <div class="tracker-row">
+          <div class="stage-num">6</div>
+          <div class="stage-info">
+            <span class="stage-name">Stage 6: Module-level design</span>
+            <span class="stage-meta">4 weeks</span>
+          </div>
+          <select class="status-select" data-stage="6" onchange="updateProgress(this)"> <option value="not-started" selected>Not started</option> <option value="in-progress">In progress</option> <option value="completed">Completed</option> </select>
+        </div>
+        <div class="tracker-row">
+          <div class="stage-num">7</div>
+          <div class="stage-info">
+            <span class="stage-name">Stage 7: API design</span>
+            <span class="stage-meta">2 weeks</span>
+          </div>
+          <select class="status-select" data-stage="7" onchange="updateProgress(this)"> <option value="not-started" selected>Not started</option> <option value="in-progress">In progress</option> <option value="completed">Completed</option> </select>
+        </div>
+        <div class="tracker-row">
+          <div class="stage-num">8</div>
+          <div class="stage-info">
+            <span class="stage-name">Stage 8: UI/UX design</span>
+            <span class="stage-meta">2 weeks</span>
+          </div>
+          <select class="status-select" data-stage="8" onchange="updateProgress(this)"> <option value="not-started" selected>Not started</option> <option value="in-progress">In progress</option> <option value="completed">Completed</option> </select>
+        </div>
+        <div class="tracker-row">
+          <div class="stage-num">9</div>
+          <div class="stage-info">
+            <span class="stage-name">Stage 9: System design</span>
+            <span class="stage-meta">4 weeks</span>
+          </div>
+          <select class="status-select" data-stage="9" onchange="updateProgress(this)"> <option value="not-started" selected>Not started</option> <option value="in-progress">In progress</option> <option value="completed">Completed</option> </select>
+        </div>
+        <div class="tracker-row">
+          <div class="stage-num">10</div>
+          <div class="stage-info">
+            <span class="stage-name">Stage 10: Implementation &amp; validation</span>
+            <span class="stage-meta">27 weeks</span>
+          </div>
+          <select class="status-select" data-stage="10" onchange="updateProgress(this)"> <option value="not-started" selected>Not started</option> <option value="in-progress">In progress</option> <option value="completed">Completed</option> </select>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="footer">
+    TestPilot AI &mdash; an autonomous multi-agent application testing platform. Stage 1 (Requirements Engineering) approved at milestone M1.
+  </div>
+
+</div>
+
+<script>
+  /* Single orchestrated motion is handled by CSS animation on the trace.
+     Reduced motion is respected via the media query above. */
+
+  function updateProgress(select) {
+    const rows = document.querySelectorAll('.tracker-row');
+    let done = 0;
+    rows.forEach((row, i) => {
+      const sel = row.querySelector('.status-select');
+      const val = sel ? sel.value : 'not-started';
+      const isDone = val === 'completed';
+      if (isDone) done++;
+      row.classList.toggle('done', isDone);
+      const num = row.querySelector('.stage-num');
+      if (num) {
+        num.textContent = isDone ? '\u2713' : (i + 1).toString();
+      }
+    });
+    const count = document.getElementById('barCount');
+    const fill = document.getElementById('barFill');
+    if (count) count.textContent = done + '/10 completed';
+    if (fill) fill.style.width = (done * 10) + '%';
+  }
+  document.addEventListener('DOMContentLoaded', () => {
+    const first = document.querySelector('.status-select');
+    if (first) updateProgress(first);
+  });
+</script>
+
+</body>
+</html>
