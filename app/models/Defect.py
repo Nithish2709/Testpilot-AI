@@ -1,9 +1,11 @@
 """Defect model — issues identified during a test run."""
 
-from sqlalchemy import UUID, VARCHAR, TEXT, DateTime, func, CheckConstraint
+import uuid
+from datetime import datetime
+from typing import Optional
+from sqlalchemy import UUID, VARCHAR, TEXT, DateTime, func, CheckConstraint, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
-
-from .base import Base
+from app.db.base import Base
 
 
 class Defect(Base):
@@ -11,31 +13,31 @@ class Defect(Base):
 
     __tablename__ = "defects"
 
-    defect_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), primary_key=True,
-        server_default=func.gen_random_uuid()
+    defect_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
     )
-    test_run_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=False,
-        ForeignKey("test_runs.test_run_id", ondelete="RESTRICT")
+    test_run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("test_runs.test_run_id", ondelete="RESTRICT"),
+        nullable=False
     )
-    result_id = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=True,
-        ForeignKey("test_results.test_run_id", ondelete="RESTRICT")
+    result_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("test_results.result_id", ondelete="RESTRICT"),
+        nullable=True
     )
-    title: Mapped[str] = mapped_column(sa_type=VARCHAR(200), nullable=False)
-    description: Mapped[str] = mapped_column(sa_type=TEXT, nullable=False)
-    severity = mapped_column(sa_type=VARCHAR(20), nullable=False)
-    status = mapped_column(sa_type=VARCHAR(20), nullable=False, default="open")
-    created_at: Mapped[DateTime] = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=False,
-        server_default=func.now()
+    title: Mapped[str] = mapped_column(VARCHAR(200), nullable=False)
+    description: Mapped[str] = mapped_column(TEXT, nullable=False)
+    severity: Mapped[str] = mapped_column(VARCHAR(20), nullable=False)
+    status: Mapped[str] = mapped_column(VARCHAR(20), nullable=False, default="open")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
-    updated_at: Mapped[DateTime] = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=False,
-        server_default=func.now()
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
 
     __table_args__ = (
-        {},
+        CheckConstraint("severity IN ('low', 'medium', 'high', 'critical')", name="ck_defects_severity"),
+        CheckConstraint("status IN ('open', 'triaged', 'resolved', 'closed', 'wontfix')", name="ck_defects_status"),
     )

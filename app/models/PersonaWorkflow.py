@@ -1,9 +1,10 @@
 """PersonaWorkflow junction table — M:N assignment of workflows to personas."""
 
-from sqlalchemy import UUID, DateTime, func, ForeignKey
+import uuid
+from datetime import datetime
+from sqlalchemy import UUID, DateTime, func, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
-
-from .base import Base
+from app.db.base import Base
 
 
 class PersonaWorkflow(Base):
@@ -11,23 +12,25 @@ class PersonaWorkflow(Base):
 
     __tablename__ = "persona_workflows"
 
-    persona_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=False,
-        ForeignKey("personas.persona_id", ondelete="RESTRICT")
+    persona_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("personas.persona_id", ondelete="RESTRICT"),
+        primary_key=True
     )
-    workflow_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=False,
-        ForeignKey("workflows.workflow_id", ondelete="RESTRICT")
+    workflow_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("workflows.workflow_id", ondelete="RESTRICT"),
+        primary_key=True
     )
-    project_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=False,
-        ForeignKey("projects.project_id", ondelete="RESTRICT")
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.project_id", ondelete="RESTRICT"),
+        nullable=False
     )
-    assigned_at: Mapped[DateTime] = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=False,
-        server_default=func.now()
+    assigned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
     __table_args__ = (
-        {},
+        UniqueConstraint("project_id", "persona_id", "workflow_id", name="uq_persona_workflows_project_pair"),
     )

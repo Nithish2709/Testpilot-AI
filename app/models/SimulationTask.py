@@ -1,9 +1,11 @@
 """SimulationTask model — persona/workflow execution assignment within a test run."""
 
-from sqlalchemy import UUID, INTEGER, DateTime, String, func, CheckConstraint
+import uuid
+from datetime import datetime
+from typing import Optional
+from sqlalchemy import UUID, INTEGER, DateTime, VARCHAR, func, CheckConstraint, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
-
-from .base import Base
+from app.db.base import Base
 
 
 class SimulationTask(Base):
@@ -11,43 +13,29 @@ class SimulationTask(Base):
 
     __tablename__ = "simulation_tasks"
 
-    task_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), primary_key=True,
-        server_default=func.gen_random_uuid()
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
     )
-    test_run_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=False,
-        ForeignKey("test_runs.test_run_id", ondelete="RESTRICT")
+    test_run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("test_runs.test_run_id", ondelete="RESTRICT"),
+        nullable=False
     )
-    persona_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=False
-    )
-    workflow_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=False
-    )
-    virtual_user_number: Mapped = mapped_column(
-        sa_type=INTEGER, nullable=True
-    )
-    execution_engine: Mapped[str] = mapped_column(
-        sa_type=String(20), nullable=False
-    )
-    status: Mapped[str] = mapped_column(
-        sa_type=VARCHAR(30), nullable=False, default="queued"
-    )
-    scheduled_at: Mapped = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=True
-    )
-    started_at: Mapped = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=True
-    )
-    completed_at: Mapped = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=True
-    )
-    created_at: Mapped[DateTime] = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=False,
-        server_default=func.now()
+    persona_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    workflow_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    virtual_user_number: Mapped[Optional[int]] = mapped_column(INTEGER, nullable=True)
+    execution_engine: Mapped[str] = mapped_column(VARCHAR(20), nullable=False)
+    status: Mapped[str] = mapped_column(VARCHAR(30), nullable=False, default="queued")
+    scheduled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
     __table_args__ = (
-        {},
+        CheckConstraint("execution_engine IN ('locust', 'playwright', 'other')", name="ck_simulation_tasks_engine"),
+        CheckConstraint("status IN ('queued', 'running', 'completed', 'failed', 'cancelled')", name="ck_simulation_tasks_status"),
+        CheckConstraint("virtual_user_number IS NULL OR virtual_user_number > 0", name="ck_simulation_tasks_vu_num"),
+        CheckConstraint("completed_at IS NULL OR started_at IS NULL OR completed_at >= started_at", name="ck_simulation_tasks_completed_after_started"),
     )

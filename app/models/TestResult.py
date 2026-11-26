@@ -1,9 +1,11 @@
 """TestResult model — functional checks or task-level outcomes."""
 
-from sqlalchemy import UUID, VARCHAR, TEXT, DateTime, func, CheckConstraint
+import uuid
+from datetime import datetime
+from typing import Optional, Any
+from sqlalchemy import UUID, VARCHAR, TEXT, DateTime, func, CheckConstraint, ForeignKey, UniqueConstraint, JSON
 from sqlalchemy.orm import Mapped, mapped_column
-
-from .base import Base
+from app.db.base import Base
 
 
 class TestResult(Base):
@@ -11,34 +13,29 @@ class TestResult(Base):
 
     __tablename__ = "test_results"
 
-    result_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), primary_key=True,
-        server_default=func.gen_random_uuid()
+    result_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
     )
-    test_run_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=False,
-        ForeignKey("test_runs.test_run_id", ondelete="RESTRICT")
+    test_run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("test_runs.test_run_id", ondelete="RESTRICT"),
+        nullable=False
     )
-    task_id: Mapped = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=True,
-        ForeignKey("simulation_tasks.task_id", ondelete="RESTRICT")
+    task_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("simulation_tasks.task_id", ondelete="RESTRICT"),
+        nullable=True
     )
-    test_name: Mapped[str] = mapped_column(
-        sa_type=VARCHAR(150), nullable=False
-    )
-    status: Mapped[str] = mapped_column(
-        sa_type=VARCHAR(20), nullable=False
-    )
-    error_message: Mapped = mapped_column(
-        sa_type=TEXT, nullable=True
-    )
-    expected_value = mapped_column(sa_type=JSON, nullable=True)
-    actual_value = mapped_column(sa_type=JSON, nullable=True)
-    executed_at: Mapped[DateTime] = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=False,
-        server_default=func.now()
+    test_name: Mapped[str] = mapped_column(VARCHAR(150), nullable=False)
+    status: Mapped[str] = mapped_column(VARCHAR(20), nullable=False)
+    error_message: Mapped[Optional[str]] = mapped_column(TEXT, nullable=True)
+    expected_value: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    actual_value: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    executed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
     __table_args__ = (
-        {},
+        CheckConstraint("status IN ('passed', 'failed', 'skipped', 'error')", name="ck_test_results_status"),
+        UniqueConstraint("test_run_id", "result_id", name="uq_test_results_run_result"),
     )

@@ -1,9 +1,10 @@
 """User model — platform users and authentication identity."""
 
+import uuid
+from datetime import datetime
 from sqlalchemy import UUID, VARCHAR, TEXT, DateTime, func, CheckConstraint
 from sqlalchemy.orm import Mapped, mapped_column
-
-from .base import Base
+from app.db.base import Base
 
 
 class User(Base):
@@ -11,33 +12,20 @@ class User(Base):
 
     __tablename__ = "users"
 
-    user_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), primary_key=True,
-        server_default=func.gen_random_uuid()
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
     )
-    username: Mapped[str] = mapped_column(
-        sa_type=VARCHAR(100), nullable=False
+    username: Mapped[str] = mapped_column(VARCHAR(100), nullable=False)
+    email: Mapped[str] = mapped_column(VARCHAR(255), unique=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
+    role: Mapped[str] = mapped_column(VARCHAR(20), nullable=False, default="user")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
-    email: Mapped[str] = mapped_column(
-        sa_type=VARCHAR(255), unique=True, nullable=False
-    )
-    password_hash: Mapped[str] = mapped_column(
-        sa_type=TEXT, nullable=False
-    )
-    role: Mapped[str] = mapped_column(
-        sa_type=VARCHAR(20), nullable=False, default="user"
-    )
-    created_at: Mapped[DateTime] = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=False,
-        server_default=func.now()
-    )
-    updated_at: Mapped[DateTime] = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=False,
-        server_default=func.now()
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
 
     __table_args__ = (
-        CheckConstraint(
-            "role IN ('user', 'admin')", name="ck_users_role"
-        ),
+        CheckConstraint("role IN ('user', 'admin')", name="ck_users_role"),
     )

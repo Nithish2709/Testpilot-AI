@@ -842,10 +842,13 @@
             <div style="font-weight: 700; color: #fff; font-size: 1.1rem; display: flex; align-items: center; gap: 8px;">
                 <span style="color: var(--accent);">TestPilot</span> AI
             </div>
-            <div style="display: flex; gap: 12px; align-items: center;">
+            <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+                <span style="display: inline-flex; align-items: center; gap: 6px; background: rgba(99, 102, 241, 0.15); color: #818cf8; border: 1px solid rgba(99, 102, 241, 0.3); padding: 6px 14px; border-radius: 8px; font-size: 0.85rem; font-weight: 600;">
+                    5/10 Stages Completed (50%)
+                </span>
                 <a href="stage1.html" style="display: inline-flex; align-items: center; gap: 6px; background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); padding: 6px 14px; border-radius: 8px; text-decoration: none; font-size: 0.85rem; font-weight: 600; transition: all 0.2s;">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                    Stage 1 Completed (Approved SRS) &rarr;
+                    Stage 1 (SRS)
                 </a>
             </div>
         </nav>
@@ -1389,79 +1392,85 @@
                     <!-- Stage 2 -->
                     <div class="tracker-row">
                         <div class="tracker-row-info">
-                            <div class="stage-num">2</div>
+                            <div class="stage-num" style="background: rgba(16, 185, 129, 0.2); color: #34d399;">✓</div>
                             <div>
                                 <div class="stage-name">Stage 2: Use Case Design</div>
-                                <div class="stage-duration">2 weeks</div>
+                                <div class="stage-duration">2 weeks · Completed</div>
                             </div>
                         </div>
                         <select class="status-select" data-stage="2" onchange="updateProgress()">
-                            <option value="Not Started" selected>Not Started</option>
+                            <option value="Not Started">Not Started</option>
                             <option value="In Progress">In Progress</option>
-                            <option value="Completed">Completed</option>
+                            <option value="Completed" selected>Completed</option>
                         </select>
                     </div>
 
                     <!-- Stage 3 -->
                     <div class="tracker-row">
                         <div class="tracker-row-info">
-                            <div class="stage-num">3</div>
+                            <div class="stage-num" style="background: rgba(16, 185, 129, 0.2); color: #34d399;">✓</div>
                             <div>
                                 <div class="stage-name">Stage 3: Software Architecture</div>
-                                <div class="stage-duration">3 weeks</div>
+                                <div class="stage-duration">3 weeks · Completed</div>
                             </div>
                         </div>
                         <select class="status-select" data-stage="3" onchange="updateProgress()">
-                            <option value="Not Started" selected>Not Started</option>
+                            <option value="Not Started">Not Started</option>
                             <option value="In Progress">In Progress</option>
-                            <option value="Completed">Completed</option>
+                            <option value="Completed" selected>Completed</option>
                         </select>
                     </div>
 
                     <!-- Stage 4 -->
                     <div class="tracker-row">
                         <div class="tracker-row-info">
-                            <div class="stage-num">4</div>
+                            <div class="stage-num" style="background: rgba(16, 185, 129, 0.2); color: #34d399;">✓</div>
                             <div>
                                 <div class="stage-name">Stage 4: UML Design</div>
-                                <div class="stage-duration">3 weeks</div>
+                                <div class="stage-duration">3 weeks · Completed</div>
                             </div>
                         </div>
                         <select class="status-select" data-stage="4" onchange="updateProgress()">
-                            <option value="Not Started" selected>Not Started</option>
+                            <option value="Not Started">Not Started</option>
                             <option value="In Progress">In Progress</option>
-                            <option value="Completed">Completed</option>
+                            <option value="Completed" selected>Completed</option>
                         </select>
                     </div>
 
                     <!-- Stage 5 -->
                     <div class="tracker-row">
                         <div class="tracker-row-info">
-                            <div class="stage-num">5</div>
+                            <div class="stage-num" style="background: rgba(16, 185, 129, 0.2); color: #34d399;">✓</div>
                             <div>
-                                <div class="stage-name">Stage 5: Database Design</div>
-                                <div class="stage-duration">2 weeks</div>
+                                <div class="stage-name" style="display: flex; align-items: center; gap: 8px;">
+                                    Stage 5: Database Design
+                                    <span style="font-size: 0.75rem; color: #34d399; padding: 2px 8px; border-radius: 4px; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3);">16 Tables Verified</span>
+                                </div>
+                                <div class="stage-duration">2 weeks · Completed</div>
                             </div>
                         </div>
                         <select class="status-select" data-stage="5" onchange="updateProgress()">
-                            <option value="Not Started" selected>Not Started</option>
+                            <option value="Not Started">Not Started</option>
                             <option value="In Progress">In Progress</option>
-                            <option value="Completed">Completed</option>
+                            <option value="Completed" selected>Completed</option>
                         </select>
                     </div>
 
                     <!-- Stage 6 -->
                     <div class="tracker-row">
                         <div class="tracker-row-info">
-                            <div class="stage-num">6</div>
+                            <div class="stage-num" style="background: rgba(99, 102, 241, 0.2); color: #818cf8;">6</div>
                             <div>
-                                <div class="stage-name">Stage 6: Module-Level Design</div>
-                                <div class="stage-duration">4 weeks</div>
+                                <div class="stage-name" style="display: flex; align-items: center; gap: 8px;">
+                                    Stage 6: Module-Level Design
+                                    <a href="testpilot_ai_module_level_design(Stage 6).md" style="font-size: 0.75rem; color: #818cf8; text-decoration: none; padding: 2px 8px; border-radius: 4px; background: rgba(99, 102, 241, 0.1); border: 1px solid rgba(99, 102, 241, 0.25);">View Spec &rarr;</a>
+                                </div>
+                                <div class="stage-duration">4 weeks · Active / Drafted</div>
                             </div>
                         </div>
                         <select class="status-select" data-stage="6" onchange="updateProgress()">
-                            <option value="Not Started" selected>Not Started</option>
-                            <option value="In Progress">In Progress</option>
+                            <option value="Not Started">Not Started</option>
+                            <option value="In Progress" selected>In Progress</option>
                             <option value="Completed">Completed</option>
                         </select>
                     </div>
@@ -1546,48 +1555,51 @@
                 <span
                     style="color: #34d399; font-weight: 700; text-transform: uppercase; font-size: 0.8rem; letter-spacing: 0.05em; display: flex; align-items: center; gap: 6px; margin-bottom: 4px;">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>
-                    Completed Milestone (M1)
+                    Completed Milestones: M1 to M5 Approved (5/10 Stages Done)
                 </span>
-                <strong style="color: #fff; font-size: 1.05rem;">Stage 1 – Requirements Engineering: Completed & Approved</strong>
+                <strong style="color: #fff; font-size: 1.05rem;">Phase A Design Foundation: Stages 1 through 5 Completed</strong>
                 <p style="margin-top: 6px; font-size: 0.9rem; color: #cbd5e1;">
-                    The requirements specification (FR-01 to FR-12, NFR-01 to NFR-11, 7 AI Agent responsibilities, and 10–500 VU targets) has been reviewed, approved, and finalized for production-oriented development.
+                    Requirements (SRS), Use Cases (Workflows), Software Architecture (9 Modules), UML System Models, and Database Design (16 Normalized PostgreSQL Entities & SQLAlchemy ORM Models) have all been designed, implemented, and validated.
                 </p>
-                <div style="margin-top: 12px;">
+                <div style="margin-top: 12px; display: flex; gap: 10px; flex-wrap: wrap;">
                     <a href="stage1.html" style="display: inline-flex; align-items: center; gap: 6px; background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); padding: 6px 14px; border-radius: 8px; text-decoration: none; font-size: 0.85rem; font-weight: 600;">
-                        Open Stage 1 Specification Document &rarr;
+                        Open Stage 1 Specification &rarr;
                     </a>
+                    <span style="display: inline-flex; align-items: center; gap: 6px; background: rgba(99, 102, 241, 0.15); color: #c7d2fe; border: 1px solid rgba(99, 102, 241, 0.3); padding: 6px 14px; border-radius: 8px; font-size: 0.85rem; font-weight: 600;">
+                        Stage 5 DB: 16 Models Verified ✓
+                    </span>
                 </div>
             </div>
 
-            <!-- Stage 2 Focus Box -->
+            <!-- Stage 6 Focus Box -->
             <div class="focus-card">
-                <span class="focus-badge">Next Working Milestone</span>
-                <h3 class="focus-title">Stage 2 – Use Case Design</h3>
-                <div class="focus-meta">Estimated duration: 2 weeks · 10 working hours</div>
+                <span class="focus-badge">Active Working Milestone</span>
+                <h3 class="focus-title">Stage 6 – Module-Level Design</h3>
+                <div class="focus-meta">Estimated duration: 4 weeks · 20 working hours</div>
 
                 <ul class="task-list">
                     <li class="task-item">
-                        <span class="task-check">✔</span> Identify actors
+                        <span class="task-check">✔</span> Design the 7 AI Agents internal state machines (LangGraph)
                     </li>
                     <li class="task-item">
-                        <span class="task-check">✔</span> Define system boundaries
+                        <span class="task-check">✔</span> Specify Requirement Analyzer & Application Explorer interfaces
                     </li>
                     <li class="task-item">
-                        <span class="task-check">✔</span> Identify all use cases
+                        <span class="task-check">✔</span> Define Persona & Workflow Generator algorithmic logic
                     </li>
                     <li class="task-item">
-                        <span class="task-check">✔</span> Define relationships
+                        <span class="task-check">✔</span> Design the Hybrid Simulation Engine (Locust API + Playwright Browser)
                     </li>
                     <li class="task-item">
-                        <span class="task-check">✔</span> Create the UML Use Case Diagram
+                        <span class="task-check">✔</span> Specify Concurrency Invariant & Assertion Validation algorithms
                     </li>
                     <li class="task-item">
-                        <span class="task-check">✔</span> Document detailed use case specifications
+                        <span class="task-check">✔</span> Define Result Analyzer & Report Generator specifications
                     </li>
                 </ul>
 
                 <div class="deliverable-callout">
-                    <strong>Final Deliverable:</strong> Complete and reviewed Use Case Design document.
+                    <strong>Final Deliverable:</strong> Comprehensive Module Specifications Document for all 7 AI Agents, Engines, and Services.
                 </div>
 
                 <div class="agreement-box">

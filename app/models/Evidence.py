@@ -1,9 +1,11 @@
 """Evidence model — metadata and storage references for artifacts."""
 
-from sqlalchemy import UUID, VARCHAR, TEXT, DateTime, func
+import uuid
+from datetime import datetime
+from typing import Optional
+from sqlalchemy import UUID, VARCHAR, TEXT, DateTime, func, CheckConstraint, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
-
-from .base import Base
+from app.db.base import Base
 
 
 class Evidence(Base):
@@ -11,26 +13,26 @@ class Evidence(Base):
 
     __tablename__ = "evidence"
 
-    evidence_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), primary_key=True,
-        server_default=func.gen_random_uuid()
+    evidence_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
     )
-    test_run_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=False,
-        ForeignKey("test_runs.test_run_id", ondelete="RESTRICT")
+    test_run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("test_runs.test_run_id", ondelete="RESTRICT"),
+        nullable=False
     )
-    result_id = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=True,
-        ForeignKey("test_results.test_run_id", ondelete="RESTRICT")
+    result_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("test_results.result_id", ondelete="RESTRICT"),
+        nullable=True
     )
-    evidence_type = mapped_column(sa_type=VARCHAR(30), nullable=False)
-    storage_path = mapped_column(sa_type=TEXT, nullable=False)
-    content_type = mapped_column(sa_type=VARCHAR(120), nullable=True)
-    created_at: Mapped[DateTime] = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=False,
-        server_default=func.now()
+    evidence_type: Mapped[str] = mapped_column(VARCHAR(30), nullable=False)
+    storage_path: Mapped[str] = mapped_column(TEXT, nullable=False)
+    content_type: Mapped[Optional[str]] = mapped_column(VARCHAR(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
     __table_args__ = (
-        {},
+        CheckConstraint("evidence_type IN ('screenshot', 'dom_snapshot', 'http_trace', 'log_excerpt', 'metrics_dump', 'other')", name="ck_evidence_type"),
     )

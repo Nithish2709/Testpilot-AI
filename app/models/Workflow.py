@@ -1,10 +1,11 @@
 """Workflow model — reusable user action sequences. Steps stored as JSONB."""
 
-from sqlalchemy import UUID, VARCHAR, TEXT, DateTime, func, CheckConstraint
+import uuid
+from datetime import datetime
+from typing import Optional, Any
+from sqlalchemy import UUID, VARCHAR, TEXT, DateTime, func, ForeignKey, UniqueConstraint, JSON
 from sqlalchemy.orm import Mapped, mapped_column
-from sqlalchemy import JSON as SA_JSON
-
-from .base import Base
+from app.db.base import Base
 
 
 class Workflow(Base):
@@ -12,30 +13,24 @@ class Workflow(Base):
 
     __tablename__ = "workflows"
 
-    workflow_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), primary_key=True,
-        server_default=func.gen_random_uuid()
+    workflow_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
     )
-    project_id: Mapped[UUID] = mapped_column(
-        sa_type=UUID(as_uuid=False), nullable=False,
-        ForeignKey("projects.project_id", ondelete="RESTRICT")
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("projects.project_id", ondelete="RESTRICT"),
+        nullable=False
     )
-    workflow_name: Mapped[str] = mapped_column(
-        sa_type=VARCHAR(150), nullable=False
+    workflow_name: Mapped[str] = mapped_column(VARCHAR(150), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(TEXT, nullable=True)
+    steps: Mapped[Any] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
-    description: Mapped[str | None] = mapped_column(
-        sa_type=TEXT, nullable=True
-    )
-    steps: Mapped = mapped_column(sa_type=SA_JSON, nullable=False)
-    created_at: Mapped[DateTime] = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=False,
-        server_default=func.now()
-    )
-    updated_at: Mapped[DateTime] = mapped_column(
-        sa_type=DateTime(timezone=True), nullable=False,
-        server_default=func.now()
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
 
     __table_args__ = (
-        {},
+        UniqueConstraint("project_id", "workflow_id", name="uq_workflows_project_workflow"),
     )
