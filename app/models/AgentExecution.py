@@ -14,7 +14,7 @@ class AgentExecution(Base):
     __tablename__ = "agent_executions"
 
     agent_execution_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=func.gen_random_uuid()
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

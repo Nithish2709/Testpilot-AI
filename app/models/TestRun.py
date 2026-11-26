@@ -2,8 +2,8 @@
 
 import uuid
 from datetime import datetime
-from typing import Optional
-from sqlalchemy import UUID, VARCHAR, DateTime, func, CheckConstraint, ForeignKey, UniqueConstraint
+from typing import Optional, Any
+from sqlalchemy import UUID, VARCHAR, DateTime, func, CheckConstraint, ForeignKey, UniqueConstraint, JSON
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db.base import Base
 
@@ -14,7 +14,7 @@ class TestRun(Base):
     __tablename__ = "test_runs"
 
     test_run_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=func.gen_random_uuid()
     )
     project_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -25,6 +25,10 @@ class TestRun(Base):
         UUID(as_uuid=True),
         ForeignKey("test_configurations.config_id", ondelete="RESTRICT"),
         nullable=False
+    )
+    configuration_snapshot: Mapped[Any] = mapped_column(
+        JSON, nullable=False,
+        comment="Immutable frozen configuration parameters at time of test run execution"
     )
     status: Mapped[str] = mapped_column(VARCHAR(30), nullable=False, default="queued")
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

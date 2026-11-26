@@ -13,7 +13,7 @@ class User(Base):
     __tablename__ = "users"
 
     user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=func.gen_random_uuid()
     )
     username: Mapped[str] = mapped_column(VARCHAR(100), nullable=False)
     email: Mapped[str] = mapped_column(VARCHAR(255), unique=True, nullable=False)

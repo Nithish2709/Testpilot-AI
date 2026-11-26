@@ -1,4 +1,4 @@
-"""TestPilot AI ORM Models."""
+"""TestPilot AI ORM Models — All 17 Relational Entities."""
 
 from app.models.User import User
 from app.models.Project import Project
@@ -6,6 +6,7 @@ from app.models.Application import Application
 from app.models.Requirement import Requirement
 from app.models.Persona import Persona
 from app.models.Workflow import Workflow
+from app.models.RequirementWorkflow import RequirementWorkflow
 from app.models.PersonaWorkflow import PersonaWorkflow
 from app.models.TestConfiguration import TestConfiguration
 from app.models.TestRun import TestRun
@@ -24,6 +25,7 @@ __all__ = [
     "Requirement",
     "Persona",
     "Workflow",
+    "RequirementWorkflow",
     "PersonaWorkflow",
     "TestConfiguration",
     "TestRun",

@@ -14,7 +14,7 @@ class TestResult(Base):
     __tablename__ = "test_results"
 
     result_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=func.gen_random_uuid()
     )
     test_run_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

@@ -1,7 +1,11 @@
 """Create all Stage 5 database tables using SQLAlchemy ORM."""
 
+from pathlib import Path
 import sys
-sys.path.insert(0, r'C:\Users\knith\Downloads\All_projects\Testpilot Ai')
+
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
 from sqlalchemy import create_engine, inspect
 from app.db.base import Base
@@ -21,7 +25,7 @@ print(f"Tables created ({len(tables)}):")
 for t in tables:
     print(f"  - {t}")
 
-print(f"\nTotal tables created: {len(tables)} of 16 expected.")
+print(f"\nTotal tables created: {len(tables)} of 17 expected.")
 
 # Clean up
 Base.metadata.drop_all(engine)

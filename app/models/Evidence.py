@@ -9,12 +9,12 @@ from app.db.base import Base
 
 
 class Evidence(Base):
-    """Stores metadata and storage references for artifacts."""
+    """Stores metadata and storage references for artifacts (screenshots, traces, logs)."""
 
     __tablename__ = "evidence"
 
     evidence_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=func.gen_random_uuid()
     )
     test_run_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -23,7 +23,12 @@ class Evidence(Base):
     )
     result_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("test_results.result_id", ondelete="RESTRICT"),
+        ForeignKey("test_results.result_id", ondelete="SET NULL"),
+        nullable=True
+    )
+    defect_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("defects.defect_id", ondelete="SET NULL"),
         nullable=True
     )
     evidence_type: Mapped[str] = mapped_column(VARCHAR(30), nullable=False)

@@ -2,8 +2,8 @@
 
 import uuid
 from datetime import datetime
-from typing import Optional
-from sqlalchemy import UUID, INTEGER, DateTime, VARCHAR, func, CheckConstraint, ForeignKey
+from typing import Optional, Any
+from sqlalchemy import UUID, INTEGER, DateTime, VARCHAR, func, CheckConstraint, ForeignKey, JSON
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db.base import Base
 
@@ -14,7 +14,7 @@ class SimulationTask(Base):
     __tablename__ = "simulation_tasks"
 
     task_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid()
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=func.gen_random_uuid()
     )
     test_run_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -23,6 +23,10 @@ class SimulationTask(Base):
     )
     persona_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     workflow_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    workflow_snapshot: Mapped[Any] = mapped_column(
+        JSON, nullable=False,
+        comment="Immutable snapshot of workflow steps and invariants at execution time"
+    )
     virtual_user_number: Mapped[Optional[int]] = mapped_column(INTEGER, nullable=True)
     execution_engine: Mapped[str] = mapped_column(VARCHAR(20), nullable=False)
     status: Mapped[str] = mapped_column(VARCHAR(30), nullable=False, default="queued")
