@@ -77,4 +77,13 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 desktop.ini
-.env.example
+
+# Celery & Redis state dumps
+dump.rdb
+celerybeat-schedule*
+.celery/
+
+# Temporary files
+*.tmp
+*.bak
+*.orig

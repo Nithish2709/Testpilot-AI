@@ -26,6 +26,11 @@ class TestResult(Base):
         ForeignKey("simulation_tasks.task_id", ondelete="RESTRICT"),
         nullable=True
     )
+    execution_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("workflow_executions.execution_id", ondelete="SET NULL"),
+        nullable=True
+    )
     test_name: Mapped[str] = mapped_column(VARCHAR(150), nullable=False)
     status: Mapped[str] = mapped_column(VARCHAR(20), nullable=False)
     error_message: Mapped[Optional[str]] = mapped_column(TEXT, nullable=True)

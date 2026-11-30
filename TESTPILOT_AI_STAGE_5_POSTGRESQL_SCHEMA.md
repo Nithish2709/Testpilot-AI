@@ -66,39 +66,40 @@ Do not introduce a second ORM or migration framework if the repository already h
 
 ---
 
-## 3. Entity inventory — 16 tables
+## 3. Entity inventory — 19 tables (Reconciled Baseline)
 
-The initial logical model contains 15 core entities plus one junction table for the many-to-many Persona–Workflow relationship.
+The reconciled logical model contains 14 core domain entities plus versioning and junction tables ensuring complete traceability, reproducibility, and defect correlation.
 
-| # | Table | Purpose |
-|---:|---|---|
-| 1 | `users` | Platform users and authentication identity |
-| 2 | `projects` | A user's testing workspace |
-| 3 | `applications` | Target applications registered inside a project |
-| 4 | `requirements` | Features, expected behaviour, and acceptance expectations |
-| 5 | `personas` | Simulated user types and roles |
-| 6 | `workflows` | Reusable sequences of application actions |
-| 7 | `persona_workflows` | Junction table assigning workflows to personas |
-| 8 | `test_configurations` | Reusable testing configuration |
-| 9 | `test_runs` | A single execution session |
-| 10 | `simulation_tasks` | Persona/workflow execution assignments within a run |
-| 11 | `test_results` | Functional checks and execution outcomes |
-| 12 | `performance_metrics` | Time-series performance measurements |
-| 13 | `defects` | Issues identified during a test run |
-| 14 | `evidence` | References to screenshots, logs, traces, and other artifacts |
-| 15 | `agent_executions` | Execution history for AI agents and their inputs/outputs |
-| 16 | `reports` | Generated reports for test runs |
+| # | Table | Purpose | Reconciled Decision |
+|---:|---|---|---|
+| 1 | `users` | Platform users, identities, and authentication | Core Tenancy |
+| 2 | `applications` | Target web applications registered independently of projects | Decision 1 & 11: Registered independently; 1 App to N Projects |
+| 3 | `projects` | User testing workspace targeting exactly one TargetApplication | Decision 1: `projects.application_id` FK |
+| 4 | `requirements` | Functional and non-functional requirements | Core Requirements |
+| 5 | `workflows` | Reusable user workflow definitions (parent entity) | Decision 5: Workflow versioning root |
+| 6 | `workflow_versions` | Versioned steps, parameters, and action sequences | Decision 5: Immutable step definitions per version |
+| 7 | `requirement_workflows` | M:N Junction tracing requirements to workflows | Decision 3: M:N Requirement ↔ Workflow |
+| 8 | `personas` | Simulated user types, behaviors, think times, and concurrency weights | Core Simulation |
+| 9 | `persona_workflows` | Junction table assigning workflows to personas with probabilities | Core Assignment |
+| 10 | `test_configuration_templates` | Reusable testing configuration profiles (VU count, ramp-up, load profile) | Decision 2: Reusable templates separated from snapshots |
+| 11 | `test_runs` | Individual testing execution sessions | Decision 2: Owns immutable `configuration_snapshot` |
+| 12 | `workflow_executions` | Concrete workflow execution per virtual user | Decision 5: Explicitly references exact `version_id` executed |
+| 13 | `test_results` | Granular step results, assertion outcomes, and response latencies | Core Verification |
+| 14 | `defects` | Detected functional issues, race conditions, and anomalies | Core Reliability |
+| 15 | `defect_test_results` | M:N Junction correlating defects with multiple test results | Decision 4: M:N Defect ↔ TestResult |
+| 16 | `evidence` | Artifact references (screenshots, DOM dumps, traces, HAR files) | Decision 4: Belongs to `test_result_id`, supports `defect_id` |
+| 17 | `performance_metrics` | Telemetry samples (RPS, latency percentiles, error rates, CPU/RAM) | Core Telemetry |
+| 18 | `reports` | Generated test reports, charts, and executive exports | Core Reporting |
+| 19 | `agent_executions` | AI agent execution tracking, token usage, tool calls, and state | Core AI Telemetry |
 
-### Important modelling decisions
+### Important modelling decisions (Reconciled)
 
-- `projects` stores project metadata. The target URL is stored in `applications`, not duplicated in `projects`.
-- A project can contain one or more target applications.
-- A persona can be associated with multiple workflows, and a workflow can be reused by multiple personas. Therefore `persona_workflows` is required.
-- A test configuration can be reused by multiple test runs.
-- An `agent_executions` row can be created before a test run exists. Therefore `project_id` is required and `test_run_id` is nullable.
-- Evidence files are stored in object/file storage. PostgreSQL stores their metadata and storage key/path, not large binary files.
-- Passwords are stored only as secure password hashes.
-- Target-application credentials are deliberately not included as plaintext columns in this initial schema. Add a dedicated encrypted credential design only when the authentication workflow is specified.
+- **Application & Project Decoupling:** `applications` represents registered target web applications. `projects` holds the testing workspace and contains an `application_id` foreign key referencing the targeted application. A single `TargetApplication` can have multiple distinct `Projects` (e.g. Staging Functional Tests vs. Production Soak Tests).
+- **Workflow Versioning:** Workflows are versioned using `workflows` (concept/metadata), `workflow_versions` (immutable sequence of actions and steps), and `workflow_executions` (runtime instance of a specific version assigned to a persona/VU).
+- **M:N Requirement ↔ Workflow Traceability:** `requirement_workflows` provides complete bi-directional traceability between business requirements and executable workflows.
+- **M:N Defect ↔ TestResult Correlation:** A concurrency defect (such as a race condition or double-allocation) typically involves multiple simultaneous test results across concurrent threads. `defect_test_results` captures this many-to-many relationship cleanly.
+- **Evidence Provenance:** `evidence` strictly originates from an individual `test_results` execution step (via `result_id`) and can optionally link to or support an associated `defect_id`.
+- **Immutable Historical Snapshots:** A `test_run` stores an immutable JSON snapshot of its configuration (`configuration_snapshot`), and each `workflow_execution` points to an immutable `version_id` (plus optional execution payload snapshot), ensuring complete reproducibility even if templates or workflow drafts are later edited.
 
 ---
 
@@ -106,25 +107,31 @@ The initial logical model contains 15 core entities plus one junction table for 
 
 | Parent | Child | Cardinality | Implementation |
 |---|---|---|---|
+| User | Application | 1:N | `applications.owner_id` |
 | User | Project | 1:N | `projects.user_id` |
-| Project | Application | 1:N | `applications.project_id` |
+| Application | Project | 1:N | `projects.application_id` (Decision 1) |
 | Project | Requirement | 1:N | `requirements.project_id` |
-| Project | Persona | 1:N | `personas.project_id` |
 | Project | Workflow | 1:N | `workflows.project_id` |
-| Project | TestConfiguration | 1:N | `test_configurations.project_id` |
-| Project | TestRun | 1:N | `test_runs.project_id` |
+| Workflow | WorkflowVersion | 1:N | `workflow_versions.workflow_id` (Decision 5) |
+| Requirement | Workflow | M:N | `requirement_workflows` (Decision 3) |
+| Project | Persona | 1:N | `personas.project_id` |
 | Persona | Workflow | M:N | `persona_workflows` |
-| TestConfiguration | TestRun | 1:N | `test_runs.config_id` |
-| TestRun | SimulationTask | 1:N | `simulation_tasks.test_run_id` |
-| PersonaWorkflow | SimulationTask | 1:N | `simulation_tasks.persona_id`, `workflow_id` |
+| Project | TestConfigurationTemplate | 1:N | `test_configuration_templates.project_id` (Decision 2) |
+| Project | TestRun | 1:N | `test_runs.project_id` |
+| TestConfigurationTemplate | TestRun | 0..1:N | `test_runs.template_id` (nullable, uses snapshot) |
+| TestRun | WorkflowExecution | 1:N | `workflow_executions.test_run_id` (Decision 5) |
+| WorkflowVersion | WorkflowExecution | 1:N | `workflow_executions.version_id` (Decision 5) |
+| Persona | WorkflowExecution | 1:N | `workflow_executions.persona_id` |
+| WorkflowExecution | TestResult | 1:N | `test_results.execution_id` |
 | TestRun | TestResult | 1:N | `test_results.test_run_id` |
-| TestRun | PerformanceMetric | 1:N | `performance_metrics.test_run_id` |
 | TestRun | Defect | 1:N | `defects.test_run_id` |
-| TestRun | Evidence | 1:N | `evidence.test_run_id` |
-| TestResult | Evidence | 1:N | `evidence.result_id` (optional) |
+| Defect | TestResult | M:N | `defect_test_results` (Decision 4) |
+| TestResult | Evidence | 1:N | `evidence.result_id` (Decision 4) |
+| Defect | Evidence | 0..1:N | `evidence.defect_id` (optional supporting link) |
+| TestRun | PerformanceMetric | 1:N | `performance_metrics.test_run_id` |
+| TestRun | Report | 1:N | `reports.test_run_id` |
 | Project | AgentExecution | 1:N | `agent_executions.project_id` |
 | TestRun | AgentExecution | 1:N, optional | `agent_executions.test_run_id` (nullable) |
-| TestRun | Report | 1:N | `reports.test_run_id` |
 
 ### Relationship rules
 
@@ -698,32 +705,35 @@ Do not add indexes without considering query patterns and write overhead. Review
 
 ---
 
-## 8. ER diagram
+## 8. ER diagram (Reconciled Baseline)
 
 ```mermaid
 erDiagram
+    USERS ||--o{ APPLICATIONS : registers
     USERS ||--o{ PROJECTS : owns
-    PROJECTS ||--o{ APPLICATIONS : contains
+    APPLICATIONS ||--o{ PROJECTS : targeted_by
     PROJECTS ||--o{ REQUIREMENTS : defines
-    PROJECTS ||--o{ PERSONAS : has
-    PROJECTS ||--o{ WORKFLOWS : has
-    PERSONAS ||--o{ PERSONA_WORKFLOWS : assigned
-    WORKFLOWS ||--o{ PERSONA_WORKFLOWS : reused
-    PROJECTS ||--o{ TEST_CONFIGURATIONS : stores
-    PROJECTS ||--o{ TEST_RUNS : has
-    TEST_CONFIGURATIONS ||--o{ TEST_RUNS : configures
-    TEST_RUNS ||--o{ SIMULATION_TASKS : schedules
-    PERSONA_WORKFLOWS ||--o{ SIMULATION_TASKS : assigned_to
-    TEST_RUNS ||--o{ TEST_RESULTS : produces
-    SIMULATION_TASKS o|--o{ TEST_RESULTS : may_produce
-    TEST_RUNS ||--o{ PERFORMANCE_METRICS : measures
+    PROJECTS ||--o{ WORKFLOWS : defines
+    WORKFLOWS ||--|{ WORKFLOW_VERSIONS : versions
+    REQUIREMENTS }o--o{ WORKFLOWS : traced_via_requirement_workflows
+    PROJECTS ||--o{ PERSONAS : defines
+    PERSONAS }o--o{ WORKFLOWS : assigned_via_persona_workflows
+    PROJECTS ||--o{ TEST_CONFIGURATION_TEMPLATES : manages
+    TEST_CONFIGURATION_TEMPLATES o|--o{ TEST_RUNS : referenced_by
+    PROJECTS ||--o{ TEST_RUNS : executes
+    TEST_RUNS ||--o{ WORKFLOW_EXECUTIONS : schedules
+    WORKFLOW_VERSIONS ||--o{ WORKFLOW_EXECUTIONS : instantiated_by
+    PERSONAS ||--o{ WORKFLOW_EXECUTIONS : performed_by
+    WORKFLOW_EXECUTIONS ||--o{ TEST_RESULTS : produces
+    TEST_RUNS ||--o{ TEST_RESULTS : scopes
     TEST_RUNS ||--o{ DEFECTS : identifies
-    TEST_RESULTS o|--o{ DEFECTS : supports
-    TEST_RUNS ||--o{ EVIDENCE : collects
-    TEST_RESULTS o|--o{ EVIDENCE : supports
-    PROJECTS ||--o{ AGENT_EXECUTIONS : records
-    TEST_RUNS o|--o{ AGENT_EXECUTIONS : optionally_scopes
+    DEFECTS }o--o{ TEST_RESULTS : correlated_via_defect_test_results
+    TEST_RESULTS ||--o{ EVIDENCE : originates
+    DEFECTS o|--o{ EVIDENCE : supported_by
+    TEST_RUNS ||--o{ PERFORMANCE_METRICS : records
     TEST_RUNS ||--o{ REPORTS : generates
+    PROJECTS ||--o{ AGENT_EXECUTIONS : tracks
+    TEST_RUNS o|--o{ AGENT_EXECUTIONS : scopes
 ```
 
 The diagram shows logical relationships. The SQL constraints are the final authority for actual referential integrity.

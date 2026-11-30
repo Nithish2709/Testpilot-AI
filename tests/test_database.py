@@ -21,14 +21,18 @@ from app.models import (
     Requirement,
     Persona,
     Workflow,
+    WorkflowVersion,
+    WorkflowExecution,
     RequirementWorkflow,
     PersonaWorkflow,
     TestConfiguration,
+    TestConfigurationTemplate,
     TestRun,
     SimulationTask,
     TestResult,
     PerformanceMetric,
     Defect,
+    DefectTestResult,
     Evidence,
     AgentExecution,
     Report,
@@ -36,6 +40,7 @@ from app.models import (
 
 # Prevent Pytest from treating ORM models as test classes
 TestConfiguration.__test__ = False
+TestConfigurationTemplate.__test__ = False
 TestRun.__test__ = False
 TestResult.__test__ = False
 
@@ -91,8 +96,8 @@ def test_db_01_create_user(db_session):
     assert user.username == "lead_tester"
 
 
-def test_db_02_create_project_with_multiple_apps(db_session):
-    """DB-02 & DB-03: Create project and register multiple applications under one project."""
+def test_db_02_multiple_projects_target_one_app(db_session):
+    """DB-02: TargetApplication registration and Project association (One Project -> Exactly One TargetApplication)."""
     user = User(
         username="dev_owner",
         email=f"owner_{uuid.uuid4().hex[:6]}@testpilot.ai",
@@ -101,29 +106,25 @@ def test_db_02_create_project_with_multiple_apps(db_session):
     db_session.add(user)
     db_session.commit()
 
-    project = Project(user_id=user.user_id, project_name="E-Commerce Testing Suite", status="active")
-    db_session.add(project)
-    db_session.commit()
-
-    app1 = Application(
-        project_id=project.project_id,
+    # TargetApplication is registered independently (Decision 1 & 11)
+    app = Application(
+        owner_id=user.user_id,
         application_name="Web Storefront",
         application_url="https://storefront.test.local",
         application_type="web"
     )
-    app2 = Application(
-        project_id=project.project_id,
-        application_name="Payments API Gateway",
-        application_url="https://api.test.local",
-        application_type="api"
-    )
-    db_session.add_all([app1, app2])
+    db_session.add(app)
     db_session.commit()
 
-    assert app1.application_id is not None
-    assert app2.application_id is not None
-    assert app1.project_id == project.project_id
-    assert app2.project_id == project.project_id
+    # Multiple projects can target this same application (Decision 1)
+    project1 = Project(user_id=user.user_id, application_id=app.application_id, project_name="Functional Project")
+    project2 = Project(user_id=user.user_id, application_id=app.application_id, project_name="Concurrency Project")
+    db_session.add_all([project1, project2])
+    db_session.commit()
+
+    assert app.application_id is not None
+    assert project1.application_id == app.application_id
+    assert project2.application_id == app.application_id
 
 
 def test_db_03_create_requirement_and_workflow_junction(db_session):
@@ -486,3 +487,229 @@ def test_db_12_jsonb_step_structure_preservation(db_session):
     fetched = db_session.query(Workflow).filter_by(workflow_id=wf.workflow_id).one()
     assert fetched.steps[1]["payload"]["items"][1]["qty"] == 5
     assert fetched.steps[2]["assertions"][0]["equals"] == "CONFIRMED"
+
+
+def test_db_13_target_application_independent_registration(db_session):
+    """Decision 1 & 11: Application registration independent of project creation; multiple projects target one app."""
+    user = User(username="app_owner", email=f"owner_{uuid.uuid4().hex[:6]}@testpilot.ai", password_hash="hash")
+    db_session.add(user)
+    db_session.commit()
+
+    # Application registered independently
+    target_app = Application(
+        owner_id=user.user_id,
+        application_name="Autonomous Bank API",
+        application_url="https://bank.internal.test",
+        application_type="api",
+    )
+    db_session.add(target_app)
+    db_session.commit()
+
+    # Two separate projects target this application
+    proj_load = Project(user_id=user.user_id, application_id=target_app.application_id, project_name="Bank Load Tests")
+    proj_sec = Project(user_id=user.user_id, application_id=target_app.application_id, project_name="Bank Security Tests")
+    db_session.add_all([proj_load, proj_sec])
+    db_session.commit()
+
+    assert target_app.application_id is not None
+    assert proj_load.application_id == target_app.application_id
+    assert proj_sec.application_id == target_app.application_id
+
+
+def test_db_14_workflow_versioning_and_execution_tracking(db_session):
+    """Decision 5: Workflows versioned using Workflows, Workflow_Versions, and Workflow_Executions."""
+    user = User(username="wf_dev", email=f"wf_{uuid.uuid4().hex[:6]}@testpilot.ai", password_hash="hash")
+    db_session.add(user)
+    db_session.commit()
+
+    project = Project(user_id=user.user_id, project_name="Versioned Workflows Project")
+    db_session.add(project)
+    db_session.commit()
+
+    # Parent workflow
+    workflow = Workflow(project_id=project.project_id, workflow_name="Checkout Flow", steps=[])
+    db_session.add(workflow)
+    db_session.commit()
+
+    # Workflow Version 1
+    ver1 = WorkflowVersion(
+        workflow_id=workflow.workflow_id,
+        version_number=1,
+        steps=[{"step": 1, "action": "ADD_TO_CART"}, {"step": 2, "action": "PAY"}],
+        changelog="Initial baseline checkout flow",
+        status="active"
+    )
+    # Workflow Version 2
+    ver2 = WorkflowVersion(
+        workflow_id=workflow.workflow_id,
+        version_number=2,
+        steps=[{"step": 1, "action": "ADD_TO_CART"}, {"step": 2, "action": "APPLY_COUPON"}, {"step": 3, "action": "PAY"}],
+        changelog="Added coupon step",
+        status="active"
+    )
+    db_session.add_all([ver1, ver2])
+    db_session.commit()
+
+    # Test run executing Version 2
+    config = TestConfiguration(
+        project_id=project.project_id,
+        config_name="Checkout Load Test",
+        virtual_users=50,
+        duration_seconds=120,
+        test_type="load",
+    )
+    db_session.add(config)
+    db_session.commit()
+
+    test_run = TestRun(
+        project_id=project.project_id,
+        config_id=config.config_id,
+        configuration_snapshot={"virtual_users": 50, "duration": 120, "version_pinned": 2},
+        status="running"
+    )
+    db_session.add(test_run)
+    db_session.commit()
+
+    # Concrete workflow execution referencing exact version 2
+    execution = WorkflowExecution(
+        test_run_id=test_run.test_run_id,
+        version_id=ver2.version_id,
+        virtual_user_index=1,
+        engine_type="locust",
+        status="completed",
+        execution_log={"steps_completed": 3, "total_latency_ms": 284}
+    )
+    db_session.add(execution)
+    db_session.commit()
+
+    assert execution.execution_id is not None
+    assert execution.version_id == ver2.version_id
+    assert ver2.version_number == 2
+
+
+def test_db_15_defect_test_result_many_to_many_junction(db_session):
+    """Decision 4: Defect and TestResult have a many-to-many relationship via Defect_TestResults."""
+    user = User(username="defect_lead", email=f"def_{uuid.uuid4().hex[:6]}@testpilot.ai", password_hash="hash")
+    db_session.add(user)
+    db_session.commit()
+
+    project = Project(user_id=user.user_id, project_name="Race Condition Study")
+    db_session.add(project)
+    db_session.commit()
+
+    config = TestConfiguration(
+        project_id=project.project_id,
+        config_name="Concurrency Check",
+        virtual_users=100,
+        duration_seconds=60,
+        test_type="stress",
+    )
+    db_session.add(config)
+    db_session.commit()
+
+    test_run = TestRun(
+        project_id=project.project_id,
+        config_id=config.config_id,
+        configuration_snapshot={"vus": 100},
+        status="completed"
+    )
+    db_session.add(test_run)
+    db_session.commit()
+
+    # Two concurrent test results detecting a collision
+    result_thread_a = TestResult(
+        test_run_id=test_run.test_run_id,
+        test_name="Allocate Seat 4B (Thread A)",
+        status="failed",
+        error_message="Seat already reserved"
+    )
+    result_thread_b = TestResult(
+        test_run_id=test_run.test_run_id,
+        test_name="Allocate Seat 4B (Thread B)",
+        status="failed",
+        error_message="Seat reservation collision"
+    )
+    db_session.add_all([result_thread_a, result_thread_b])
+    db_session.commit()
+
+    # A single shared race-condition defect
+    defect = Defect(
+        test_run_id=test_run.test_run_id,
+        title="Double Allocation Race Condition on Seat 4B",
+        description="Concurrent threads simultaneously claimed Seat 4B without row lock.",
+        severity="critical",
+        status="open"
+    )
+    db_session.add(defect)
+    db_session.commit()
+
+    # Correlate both results with this defect via DefectTestResult
+    link_a = DefectTestResult(defect_id=defect.defect_id, result_id=result_thread_a.result_id)
+    link_b = DefectTestResult(defect_id=defect.defect_id, result_id=result_thread_b.result_id)
+    db_session.add_all([link_a, link_b])
+    db_session.commit()
+
+    # Evidence originating from result_thread_a and supporting defect
+    evidence = Evidence(
+        test_run_id=test_run.test_run_id,
+        result_id=result_thread_a.result_id,
+        defect_id=defect.defect_id,
+        evidence_type="http_trace",
+        storage_path="/artifacts/traces/seat_4b_collision.json",
+        content_type="application/json"
+    )
+    db_session.add(evidence)
+    db_session.commit()
+
+    linked = db_session.query(DefectTestResult).filter_by(defect_id=defect.defect_id).all()
+    assert len(linked) == 2
+    assert evidence.result_id == result_thread_a.result_id
+    assert evidence.defect_id == defect.defect_id
+
+
+def test_db_16_test_configuration_template_and_immutable_snapshot(db_session):
+    """Decision 2: Reusable TestConfigurationTemplate is separate from immutable TestRunConfiguration snapshot."""
+    user = User(username="template_owner", email=f"tmpl_{uuid.uuid4().hex[:6]}@testpilot.ai", password_hash="hash")
+    db_session.add(user)
+    db_session.commit()
+
+    project = Project(user_id=user.user_id, project_name="Template Snapshot Project")
+    db_session.add(project)
+    db_session.commit()
+
+    # Reusable Template
+    template = TestConfigurationTemplate(
+        project_id=project.project_id,
+        config_name="Soak Profile High Load",
+        virtual_users=250,
+        duration_seconds=3600,
+        test_type="soak",
+        ramp_up_seconds=300
+    )
+    db_session.add(template)
+    db_session.commit()
+
+    # TestRun executing with snapshot
+    frozen_config = {
+        "virtual_users": template.virtual_users,
+        "duration_seconds": template.duration_seconds,
+        "test_type": template.test_type,
+        "ramp_up_seconds": template.ramp_up_seconds,
+        "frozen_timestamp": "2026-11-30T09:50:00Z"
+    }
+    test_run = TestRun(
+        project_id=project.project_id,
+        config_id=template.config_id,
+        configuration_snapshot=frozen_config,
+        status="running"
+    )
+    db_session.add(test_run)
+    db_session.commit()
+
+    # Even if the template is subsequently modified, the TestRun retains its immutable snapshot
+    template.virtual_users = 400
+    db_session.commit()
+
+    run_record = db_session.query(TestRun).filter_by(test_run_id=test_run.test_run_id).one()
+    assert run_record.configuration_snapshot["virtual_users"] == 250
+    assert template.virtual_users == 400

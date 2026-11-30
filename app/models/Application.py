@@ -2,23 +2,24 @@
 
 import uuid
 from datetime import datetime
+from typing import Optional
 from sqlalchemy import UUID, VARCHAR, TEXT, DateTime, func, CheckConstraint, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db.base import Base
 
 
 class Application(Base):
-    """Target application registered inside a project."""
+    """Target application registered independently. Multiple projects can target one application."""
 
     __tablename__ = "applications"
 
     application_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=func.gen_random_uuid()
     )
-    project_id: Mapped[uuid.UUID] = mapped_column(
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("projects.project_id", ondelete="RESTRICT"),
-        nullable=False
+        ForeignKey("users.user_id", ondelete="RESTRICT"),
+        nullable=True,
     )
     application_name: Mapped[str] = mapped_column(VARCHAR(150), nullable=False)
     application_url: Mapped[str] = mapped_column(TEXT, nullable=False)

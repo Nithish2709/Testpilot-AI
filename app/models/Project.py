@@ -21,6 +21,11 @@ class Project(Base):
         ForeignKey("users.user_id", ondelete="RESTRICT"),
         nullable=False
     )
+    application_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("applications.application_id", ondelete="RESTRICT"),
+        nullable=True
+    )
     project_name: Mapped[str] = mapped_column(VARCHAR(150), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(TEXT, nullable=True)
     status: Mapped[str] = mapped_column(VARCHAR(30), nullable=False, default="active")
