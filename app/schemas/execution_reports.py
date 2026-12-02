@@ -1,0 +1,163 @@
+"""Workflow, WorkflowVersion, TestConfiguration, TestRun, Results, Reports, and AI Health schemas."""
+
+from datetime import datetime
+from typing import Any, Dict, List, Literal, Optional
+import uuid
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+# --- Workflows ---
+
+class WorkflowCreate(BaseModel):
+    workflow_name: str = Field(min_length=2, max_length=150)
+    description: Optional[str] = Field(default=None, max_length=4000)
+    steps: List[Dict[str, Any]] = Field(min_length=1)
+    requirement_ids: List[uuid.UUID] = Field(default_factory=list)
+    persona_ids: List[uuid.UUID] = Field(default_factory=list)
+    changelog: Optional[str] = Field(default="Initial version", max_length=1000)
+    is_ai_generated: bool = False
+
+
+class WorkflowReviewRequest(BaseModel):
+    version_id: Optional[uuid.UUID] = None
+    review_notes: Optional[str] = Field(default=None, max_length=1000)
+
+
+class WorkflowVersionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    version_id: uuid.UUID
+    workflow_id: uuid.UUID
+    version_number: int
+    steps: Any
+    changelog: Optional[str] = None
+    status: str
+    created_at: datetime
+
+
+class WorkflowOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    workflow_id: uuid.UUID
+    project_id: uuid.UUID
+    workflow_name: str
+    description: Optional[str] = None
+    steps: Any
+    created_at: datetime
+    updated_at: datetime
+    latest_version: Optional[WorkflowVersionOut] = None
+
+
+# --- Test Configurations ---
+
+class TestConfigurationCreate(BaseModel):
+    config_name: str = Field(min_length=2, max_length=120)
+    virtual_users: int = Field(ge=1, le=500)
+    duration_seconds: int = Field(gt=0, le=86400)
+    test_type: Literal["functional", "load", "stress", "spike", "soak", "combined"] = "load"
+    ramp_up_seconds: int = Field(default=0, ge=0, le=86400)
+
+    @model_validator(mode="after")
+    def validate_ramp_up_and_combination(self) -> "TestConfigurationCreate":
+        if self.ramp_up_seconds > self.duration_seconds:
+            raise ValueError("ramp_up_seconds cannot exceed duration_seconds.")
+        if self.test_type == "functional" and self.virtual_users > 25:
+            raise ValueError("functional test_type is limited to <= 25 virtual_users; use load/stress/combined for higher concurrency.")
+        return self
+
+
+class TestConfigurationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    config_id: uuid.UUID
+    project_id: uuid.UUID
+    config_name: str
+    virtual_users: int
+    duration_seconds: int
+    test_type: str
+    ramp_up_seconds: int
+    created_at: datetime
+    updated_at: datetime
+
+
+# --- Test Runs & Results ---
+
+class TestRunCreate(BaseModel):
+    project_id: uuid.UUID
+    config_id: uuid.UUID
+
+
+class TestRunOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    test_run_id: uuid.UUID
+    project_id: uuid.UUID
+    config_id: uuid.UUID
+    configuration_snapshot: Dict[str, Any]
+    status: str
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    created_at: datetime
+
+
+class TestResultOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    result_id: uuid.UUID
+    test_run_id: uuid.UUID
+    task_id: Optional[uuid.UUID] = None
+    execution_id: Optional[uuid.UUID] = None
+    test_name: str
+    status: str
+    error_message: Optional[str] = None
+    expected_value: Optional[Any] = None
+    actual_value: Optional[Any] = None
+    executed_at: datetime
+
+
+class DefectOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    defect_id: uuid.UUID
+    test_run_id: uuid.UUID
+    result_id: Optional[uuid.UUID] = None
+    title: str
+    description: str
+    severity: str
+    status: str
+    created_at: datetime
+
+
+class PerformanceMetricOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    metric_id: uuid.UUID
+    test_run_id: uuid.UUID
+    metric_name: str
+    metric_value: float
+    unit: str
+    labels: Optional[Dict[str, Any]] = None
+    recorded_at: datetime
+
+
+class TestRunResultsOut(BaseModel):
+    test_run: TestRunOut
+    results: List[TestResultOut]
+    defects: List[DefectOut]
+    metrics: List[PerformanceMetricOut]
+
+
+# --- Reports ---
+
+class ReportCreateRequest(BaseModel):
+    report_type: Literal["html", "pdf", "json", "summary"] = "html"
+
+
+class ReportOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    report_id: uuid.UUID
+    test_run_id: uuid.UUID
+    report_type: str
+    storage_path: str
+    generated_at: datetime

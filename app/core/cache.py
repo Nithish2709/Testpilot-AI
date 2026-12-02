@@ -1,0 +1,178 @@
+"""Shared Redis-backed cache, rate limiter, token blocklist, idempotency, and job store."""
+
+import json
+import threading
+import time
+from typing import Any, Dict, Optional, Tuple
+import redis
+from app.core.config import get_settings
+
+
+class CacheBackend:
+    """Thread-safe cache wrapping Redis with automatic in-memory fallback when Redis is unreachable."""
+
+    def __init__(self, redis_url: Optional[str] = None) -> None:
+        settings = get_settings()
+        self._redis_url = redis_url or settings.redis_url
+        self._lock = threading.Lock()
+        self._memory: Dict[str, Tuple[Any, Optional[float]]] = {}
+        self._client: Optional[redis.Redis] = None
+        self._redis_available: Optional[bool] = None
+
+    def _get_redis(self) -> Optional[redis.Redis]:
+        if self._redis_available is False:
+            return None
+        if self._client is None:
+            try:
+                client = redis.Redis.from_url(
+                    self._redis_url,
+                    socket_connect_timeout=0.3,
+                    socket_timeout=0.5,
+                    decode_responses=True,
+                )
+                client.ping()
+                self._client = client
+                self._redis_available = True
+            except Exception:
+                self._redis_available = False
+                return None
+        return self._client
+
+    def reset_memory(self) -> None:
+        """Reset in-memory store (used in tests)."""
+        with self._lock:
+            self._memory.clear()
+
+    def _purge_expired(self, key: str) -> None:
+        item = self._memory.get(key)
+        if item and item[1] is not None and time.time() > item[1]:
+            del self._memory[key]
+
+    def set(self, key: str, value: str, ttl_seconds: Optional[int] = None) -> None:
+        client = self._get_redis()
+        if client is not None:
+            try:
+                client.set(key, value, ex=ttl_seconds)
+                return
+            except Exception:
+                self._redis_available = False
+
+        with self._lock:
+            expires_at = time.time() + ttl_seconds if ttl_seconds else None
+            self._memory[key] = (value, expires_at)
+
+    def get(self, key: str) -> Optional[str]:
+        client = self._get_redis()
+        if client is not None:
+            try:
+                return client.get(key)
+            except Exception:
+                self._redis_available = False
+
+        with self._lock:
+            self._purge_expired(key)
+            item = self._memory.get(key)
+            return item[0] if item else None
+
+    def exists(self, key: str) -> bool:
+        return self.get(key) is not None
+
+    def delete(self, key: str) -> None:
+        client = self._get_redis()
+        if client is not None:
+            try:
+                client.delete(key)
+                return
+            except Exception:
+                self._redis_available = False
+
+        with self._lock:
+            self._memory.pop(key, None)
+
+    def incr_with_window(self, key: str, window_seconds: int) -> Tuple[int, int]:
+        """Atomically increment a counter within a fixed window. Returns (count, ttl_remaining)."""
+        client = self._get_redis()
+        if client is not None:
+            try:
+                pipe = client.pipeline()
+                pipe.incr(key)
+                pipe.ttl(key)
+                count, ttl = pipe.execute()
+                if ttl is None or ttl < 0:
+                    client.expire(key, window_seconds)
+                    ttl = window_seconds
+                return int(count), max(1, int(ttl))
+            except Exception:
+                self._redis_available = False
+
+        now = time.time()
+        with self._lock:
+            self._purge_expired(key)
+            item = self._memory.get(key)
+            if item is None:
+                expires_at = now + window_seconds
+                self._memory[key] = (1, expires_at)
+                return 1, window_seconds
+            new_count = int(item[0]) + 1
+            expires_at = item[1] or (now + window_seconds)
+            self._memory[key] = (new_count, expires_at)
+            ttl_remaining = max(1, int(expires_at - now))
+            return new_count, ttl_remaining
+
+
+class RateLimiter:
+    """Shared Redis-backed rate limiter."""
+
+    def __init__(self, cache: CacheBackend) -> None:
+        self.cache = cache
+
+    def check(self, identifier: str, limit: int, window_seconds: int) -> Tuple[bool, int, int]:
+        """Returns (allowed, remaining, retry_after_seconds)."""
+        key = f"ratelimit:{identifier}"
+        count, ttl = self.cache.incr_with_window(key, window_seconds)
+        allowed = count <= limit
+        remaining = max(0, limit - count)
+        return allowed, remaining, ttl
+
+
+class IdempotencyStore:
+    """Stores idempotency results keyed by user + endpoint + Idempotency-Key."""
+
+    def __init__(self, cache: CacheBackend, ttl_seconds: int = 86400) -> None:
+        self.cache = cache
+        self.ttl_seconds = ttl_seconds
+
+    def get_record(self, scope: str, idempotency_key: str) -> Optional[Dict[str, Any]]:
+        raw = self.cache.get(f"idemp:{scope}:{idempotency_key}")
+        if raw is None:
+            return None
+        return json.loads(raw)
+
+    def save_record(self, scope: str, idempotency_key: str, status_code: int, body: Dict[str, Any]) -> None:
+        payload = json.dumps({"status_code": status_code, "body": body}, default=str)
+        self.cache.set(f"idemp:{scope}:{idempotency_key}", payload, ttl_seconds=self.ttl_seconds)
+
+
+class JobStore:
+    """Tracks asynchronous job states across FastAPI and Celery workers."""
+
+    def __init__(self, cache: CacheBackend, ttl_seconds: int = 86400 * 7) -> None:
+        self.cache = cache
+        self.ttl_seconds = ttl_seconds
+
+    def save_job(self, job_id: str, data: Dict[str, Any]) -> None:
+        self.cache.set(f"job:{job_id}", json.dumps(data, default=str), ttl_seconds=self.ttl_seconds)
+
+    def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        raw = self.cache.get(f"job:{job_id}")
+        return json.loads(raw) if raw else None
+
+
+_cache_backend = CacheBackend()
+rate_limiter = RateLimiter(_cache_backend)
+idempotency_store = IdempotencyStore(_cache_backend)
+job_store = JobStore(_cache_backend)
+
+
+def get_cache_backend() -> CacheBackend:
+    return _cache_backend

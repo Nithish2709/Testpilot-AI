@@ -18,7 +18,7 @@ class User(Base):
     username: Mapped[str] = mapped_column(VARCHAR(100), nullable=False)
     email: Mapped[str] = mapped_column(VARCHAR(255), unique=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(TEXT, nullable=False)
-    role: Mapped[str] = mapped_column(VARCHAR(20), nullable=False, default="user")
+    role: Mapped[str] = mapped_column(VARCHAR(20), nullable=False, default="developer")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -27,5 +27,5 @@ class User(Base):
     )
 
     __table_args__ = (
-        CheckConstraint("role IN ('user', 'admin')", name="ck_users_role"),
+        CheckConstraint("role IN ('developer', 'admin', 'viewer', 'user')", name="ck_users_role"),
     )

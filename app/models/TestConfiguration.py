@@ -33,7 +33,7 @@ class TestConfiguration(Base):
     )
 
     __table_args__ = (
-        CheckConstraint("virtual_users BETWEEN 10 AND 500", name="ck_test_configurations_virtual_users"),
+        CheckConstraint("virtual_users BETWEEN 1 AND 500", name="ck_test_configurations_virtual_users"),
         CheckConstraint("duration_seconds > 0", name="ck_test_configurations_duration_seconds"),
         CheckConstraint("test_type IN ('functional', 'load', 'stress', 'spike', 'soak', 'combined')", name="ck_test_configurations_test_type"),
         CheckConstraint("ramp_up_seconds >= 0", name="ck_test_configurations_ramp_up_seconds"),

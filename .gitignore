@@ -25,14 +25,18 @@ venv.bak/
 *.pem
 *.key
 *.cert
+*.secret
+secrets/
 
 # Testing & Coverage
 .pytest_cache/
 .coverage
 .coverage.*
+coverage.xml
 htmlcov/
 .tox/
 .nox/
+pytestdebug.log
 
 # Linters & Type Checking
 .mypy_cache/
@@ -48,11 +52,15 @@ dmypy.json
 *.db-wal
 *.db-shm
 
-# TestPilot AI Runtime Artifacts & Evidence Storage
+# TestPilot AI Runtime Artifacts, Generated Reports & Evidence Storage
 /storage/
 /evidence_store/
+/reports/
+/artifacts/
 /playwright-report/
 /test-results/
+/screenshots/
+/traces/
 .playwright/
 locustfile.log
 *.log
