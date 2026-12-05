@@ -16,6 +16,7 @@ langchain-core>=0.3.0
 structlog>=24.1.0
 tenacity>=8.2.3
 playwright>=1.45.0
+locust>=2.29.0,<3.0.0
 pytest>=8.0.0
 pytest-asyncio>=0.23.0
 python-dotenv>=1.0.1
