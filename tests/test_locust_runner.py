@@ -1,13 +1,13 @@
-"""Focused tests for Phase 2.1 programmatic Locust Execution Runner."""
+"""Focused tests for Phase 2.1/2.2 programmatic Locust Execution Runner via isolated child process."""
 
 import importlib.util
-import json
+from pathlib import Path
+import subprocess
+import sys
 import threading
 import time
 import uuid
 import pytest
-from requests import Response
-from requests.adapters import BaseAdapter
 from app.execution import (
     EngineTaskSpec,
     EngineType,
@@ -22,39 +22,7 @@ from app.execution import (
     register_locust_engine,
 )
 
-
-class _ControlledHTTPAdapter(BaseAdapter):
-    """In-memory requests HTTP adapter capturing real Locust HttpSession calls without external network I/O."""
-
-    def __init__(self, fail_path: str | None = None, delay_s: float = 0.002) -> None:
-        self.fail_path = fail_path
-        self.delay_s = delay_s
-        self.lock = threading.Lock()
-        self.requests_seen: list[dict] = []
-
-    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
-        if self.delay_s > 0:
-            time.sleep(self.delay_s)
-
-        path = request.path_url.split("?")[0]
-        with self.lock:
-            self.requests_seen.append({"method": request.method, "url": request.url, "path": path})
-
-        resp = Response()
-        resp.request = request
-        resp.url = request.url
-        resp.headers["Content-Type"] = "application/json"
-
-        if self.fail_path and path == self.fail_path:
-            resp.status_code = 500
-            resp._content = json.dumps({"error": "simulated failure", "status": "error"}).encode("utf-8")
-        else:
-            resp.status_code = 200
-            resp._content = json.dumps({"status": "ok", "method": request.method, "path": path}).encode("utf-8")
-        return resp
-
-    def close(self) -> None:
-        return None
+HARNESS_PATH = Path(__file__).resolve().with_name("locust_test_harness.py")
 
 
 def _metric_map(result) -> dict[str, float]:
@@ -67,35 +35,41 @@ def test_locust_real_dependency_available_and_user_class_conversion():
     assert health.available is True
     assert health.version is not None
 
-    runtime = engine._load_locust_runtime()
-    task_spec = EngineTaskSpec(
-        workflow_id=uuid.uuid4(),
-        engine_type=EngineType.LOCUST,
-        persona_name="APIClient",
-        virtual_users=3,
-        steps=[
-            WorkflowStepSpec(step_order=1, action="list_items", method="GET", target="/api/items"),
-            WorkflowStepSpec(
-                step_order=2,
-                action="create_item",
-                method="POST",
-                target="/api/items",
-                payload={"name": "widget"},
-            ),
-            WorkflowStepSpec(step_order=3, action="update_item", method="PUT", target="/api/items/1", payload={"name": "w2"}),
-            WorkflowStepSpec(step_order=4, action="patch_item", method="PATCH", target="/api/items/1", payload={"active": True}),
-            WorkflowStepSpec(step_order=5, action="delete_item", method="DELETE", target="/api/items/1"),
-        ],
-    )
-    user_classes = engine._build_user_classes(runtime, [task_spec])
-    assert len(user_classes) == 1
-    assert user_classes[0].weight == 3
-    assert len(user_classes[0].tasks) == 1
+    # Verify declarative task-to-HttpUser conversion inside an isolated subprocess
+    # so parent process never imports locust or gevent.
+    script = """
+from gevent import monkey
+monkey.patch_all()
+import uuid
+from app.execution.locust_worker import build_user_classes_from_plan
+
+task_dict = {
+    "task_id": str(uuid.uuid4()),
+    "workflow_id": str(uuid.uuid4()),
+    "engine_type": "locust",
+    "persona_name": "APIClient",
+    "virtual_users": 3,
+    "steps": [
+        {"step_order": 1, "action": "list_items", "method": "GET", "target": "/api/items"},
+        {"step_order": 2, "action": "create_item", "method": "POST", "target": "/api/items", "payload": {"name": "w"}},
+        {"step_order": 3, "action": "update_item", "method": "PUT", "target": "/api/items/1", "payload": {"name": "w2"}},
+        {"step_order": 4, "action": "patch_item", "method": "PATCH", "target": "/api/items/1", "payload": {"active": True}},
+        {"step_order": 5, "action": "delete_item", "method": "DELETE", "target": "/api/items/1"},
+    ],
+    "execution_parameters": {},
+}
+classes = build_user_classes_from_plan([task_dict])
+assert len(classes) == 1
+assert classes[0].weight == 3
+assert len(classes[0].tasks) == 1
+print("USER_CLASS_OK")
+"""
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert "USER_CLASS_OK" in proc.stdout
 
 
 def test_locust_runner_executes_concurrent_users_and_collects_success_metrics():
-    shared_adapter = _ControlledHTTPAdapter(delay_s=0.005)
-    engine = LocustExecutionEngine(http_adapter_factory=lambda: shared_adapter)
+    engine = LocustExecutionEngine(worker_entrypoint=HARNESS_PATH)
 
     tasks = [
         EngineTaskSpec(
@@ -114,7 +88,10 @@ def test_locust_runner_executes_concurrent_users_and_collects_success_metrics():
                     action="browse",
                     method="GET",
                     target="/api/catalog",
-                    assertions=[{"type": "status_code", "expected": 200}, {"type": "json_equals", "field": "status", "expected": "ok"}],
+                    assertions=[
+                        {"type": "status_code", "expected": 200},
+                        {"type": "json_equals", "field": "status", "expected": "ok"},
+                    ],
                 ),
                 WorkflowStepSpec(
                     step_order=2,
@@ -150,18 +127,16 @@ def test_locust_runner_executes_concurrent_users_and_collects_success_metrics():
     assert metrics["max_response_time"] >= metrics["min_response_time"]
     assert metrics["throughput"] > 0.0
 
-    # Verify HTTP methods exercised against authorized paths only
-    methods_sent = {r["method"] for r in shared_adapter.requests_seen}
-    assert {"GET", "POST"}.issubset(methods_sent)
     assert len(result.step_outcomes) >= 2
     assert all(o.status == StepStatus.PASSED for o in result.step_outcomes)
     assert result.metadata["virtual_users"] == 3
     assert result.metadata["spawn_rate"] == 3.0
+    assert result.metadata["gevent_patched"] is True
 
 
-def test_locust_runner_captures_failed_requests_and_assertion_failures():
-    shared_adapter = _ControlledHTTPAdapter(fail_path="/api/broken", delay_s=0.002)
-    engine = LocustExecutionEngine(http_adapter_factory=lambda: shared_adapter)
+def test_locust_runner_captures_failed_requests_and_assertion_failures(monkeypatch):
+    monkeypatch.setenv("TESTPILOT_MOCK_FAIL_PATH", "/api/broken")
+    engine = LocustExecutionEngine(worker_entrypoint=HARNESS_PATH)
 
     tasks = [
         EngineTaskSpec(
@@ -202,8 +177,7 @@ def test_locust_runner_captures_failed_requests_and_assertion_failures():
 
 
 def test_locust_runner_cancellation_stops_before_full_duration():
-    shared_adapter = _ControlledHTTPAdapter(delay_s=0.01)
-    engine = LocustExecutionEngine(http_adapter_factory=lambda: shared_adapter)
+    engine = LocustExecutionEngine(worker_entrypoint=HARNESS_PATH, grace_period_seconds=3.0)
     run_id = uuid.uuid4()
 
     tasks = [
@@ -216,6 +190,11 @@ def test_locust_runner_cancellation_stops_before_full_duration():
     ]
 
     def _cancel_shortly():
+        # Wait until worker is actively tracked in parent engine
+        for _ in range(50):
+            if run_id in engine.active_run_ids():
+                break
+            time.sleep(0.05)
         time.sleep(0.25)
         engine.cancel(run_id)
 
@@ -227,16 +206,16 @@ def test_locust_runner_cancellation_stops_before_full_duration():
         tasks=tasks,
         configuration_snapshot={"virtual_users": 2, "duration_seconds": 10, "spawn_rate": 2},
     )
-    t.join(timeout=2.0)
+    t.join(timeout=3.0)
 
     assert result.status == ExecutionStatus.CANCELLED
+    assert result.metadata.get("forced_termination") is False
     assert result.metadata["actual_duration_seconds"] < 5.0
 
 
 def test_locust_execution_manager_end_to_end_coordination():
-    shared_adapter = _ControlledHTTPAdapter(delay_s=0.002)
     manager = ExecutionManager()
-    register_locust_engine(manager, LocustExecutionEngine(http_adapter_factory=lambda: shared_adapter))
+    register_locust_engine(manager, LocustExecutionEngine(worker_entrypoint=HARNESS_PATH))
 
     req = ExecutionRequest(
         test_run_id=uuid.uuid4(),
@@ -262,8 +241,7 @@ def test_locust_execution_manager_end_to_end_coordination():
 
 
 def test_locust_runner_rejects_missing_dep_and_invalid_request_before_execution(monkeypatch):
-    # Invalid SSRF request rejected before running any Locust greenlets
-    engine = LocustExecutionEngine(http_adapter_factory=lambda: _ControlledHTTPAdapter())
+    engine = LocustExecutionEngine(worker_entrypoint=HARNESS_PATH)
     with pytest.raises(InvalidExecutionConfigError):
         engine.execute(
             test_run_id=uuid.uuid4(),
@@ -279,7 +257,6 @@ def test_locust_runner_rejects_missing_dep_and_invalid_request_before_execution(
             configuration_snapshot={"virtual_users": 1, "duration_seconds": 1},
         )
 
-    # Missing locust dependency raises EngineUnavailableError cleanly
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
     with pytest.raises(EngineUnavailableError):
         engine.execute(
