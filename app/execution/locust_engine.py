@@ -59,6 +59,9 @@ class LocustRunPlan(BaseModel):
 
     target_base_url: str
     virtual_users: int = Field(ge=1, le=MAX_VIRTUAL_USERS)
+    allocated_virtual_users: int = Field(ge=1, le=MAX_VIRTUAL_USERS)
+    configured_virtual_users: int = Field(ge=1, le=MAX_VIRTUAL_USERS)
+    strict_allocation: bool = False
     duration_seconds: int = Field(gt=0, le=MAX_DURATION_SECONDS)
     ramp_up_seconds: int = Field(default=0, ge=0, le=MAX_DURATION_SECONDS)
     spawn_rate: float = Field(gt=0.0, le=MAX_SPAWN_RATE)
@@ -86,7 +89,7 @@ class LocustExecutionEngine(ExecutionEngine):
         locust_module_name: str = "locust",
         worker_entrypoint: Optional[Path | str] = None,
         grace_period_seconds: float = 3.0,
-        execution_timeout_buffer_seconds: float = 15.0,
+        execution_timeout_buffer_seconds: float = 25.0,
         max_recorded_step_outcomes: int = DEFAULT_MAX_RECORDED_STEP_OUTCOMES,
         poll_interval_seconds: float = 0.05,
     ) -> None:
@@ -199,7 +202,7 @@ class LocustExecutionEngine(ExecutionEngine):
                 engine_type=self.engine_type.value,
             )
 
-        if not (1 <= task.virtual_users <= MAX_VIRTUAL_USERS):
+        if not isinstance(task.virtual_users, int) or isinstance(task.virtual_users, bool) or not (1 <= task.virtual_users <= MAX_VIRTUAL_USERS):
             raise InvalidExecutionConfigError(
                 f"Task '{task.task_id}' virtual_users must be between 1 and {MAX_VIRTUAL_USERS}.",
                 engine_type=self.engine_type.value,
@@ -280,7 +283,32 @@ class LocustExecutionEngine(ExecutionEngine):
             self._validate_task(task, safe_url)
 
         allocated_vus = sum(t.virtual_users for t in tasks)
+        if not (1 <= allocated_vus <= MAX_VIRTUAL_USERS):
+            raise InvalidExecutionConfigError(
+                f"Sum of task virtual_users ({allocated_vus}) must be between 1 and {MAX_VIRTUAL_USERS}.",
+                engine_type=self.engine_type.value,
+            )
+
         snap = configuration_snapshot or {}
+        strict_allocation = snap.get("strict_allocation", False)
+        if not isinstance(strict_allocation, bool):
+            raise InvalidExecutionConfigError(
+                "configuration_snapshot.strict_allocation must be a boolean.",
+                engine_type=self.engine_type.value,
+            )
+
+        if "locust_virtual_users" in snap:
+            locust_vus = snap["locust_virtual_users"]
+            if not isinstance(locust_vus, int) or isinstance(locust_vus, bool) or not (1 <= locust_vus <= MAX_VIRTUAL_USERS):
+                raise InvalidExecutionConfigError(
+                    f"configuration_snapshot.locust_virtual_users must be an integer between 1 and {MAX_VIRTUAL_USERS}.",
+                    engine_type=self.engine_type.value,
+                )
+            if allocated_vus != locust_vus:
+                raise InvalidExecutionConfigError(
+                    f"Sum of Locust task virtual_users ({allocated_vus}) must equal configured locust_virtual_users ({locust_vus}).",
+                    engine_type=self.engine_type.value,
+                )
 
         snapshot_vus = snap.get("virtual_users", allocated_vus)
         if not isinstance(snapshot_vus, int) or isinstance(snapshot_vus, bool) or not (1 <= snapshot_vus <= MAX_VIRTUAL_USERS):
@@ -291,6 +319,11 @@ class LocustExecutionEngine(ExecutionEngine):
         if allocated_vus > snapshot_vus:
             raise InvalidExecutionConfigError(
                 f"Sum of task virtual_users ({allocated_vus}) exceeds configured virtual_users ({snapshot_vus}).",
+                engine_type=self.engine_type.value,
+            )
+        if strict_allocation and allocated_vus != snapshot_vus:
+            raise InvalidExecutionConfigError(
+                f"Strict allocation enabled: sum of task virtual_users ({allocated_vus}) must equal configured virtual_users ({snapshot_vus}).",
                 engine_type=self.engine_type.value,
             )
 
@@ -327,13 +360,16 @@ class LocustExecutionEngine(ExecutionEngine):
                 )
             spawn_rate = float(raw_spawn_rate)
         elif ramp_up_seconds > 0:
-            spawn_rate = round(max(0.1, min(MAX_SPAWN_RATE, float(snapshot_vus) / float(ramp_up_seconds))), 4)
+            spawn_rate = round(max(0.1, min(MAX_SPAWN_RATE, float(allocated_vus) / float(ramp_up_seconds))), 4)
         else:
-            spawn_rate = float(min(MAX_SPAWN_RATE, snapshot_vus))
+            spawn_rate = float(min(MAX_SPAWN_RATE, allocated_vus))
 
         return LocustRunPlan(
             target_base_url=safe_url,
-            virtual_users=snapshot_vus,
+            virtual_users=allocated_vus,
+            allocated_virtual_users=allocated_vus,
+            configured_virtual_users=snapshot_vus,
+            strict_allocation=strict_allocation,
             duration_seconds=duration_seconds,
             ramp_up_seconds=ramp_up_seconds,
             spawn_rate=spawn_rate,
@@ -392,6 +428,8 @@ class LocustExecutionEngine(ExecutionEngine):
         was_cancelled: bool,
         forced_termination: bool,
         fallback_started_at: datetime,
+        plan: LocustRunPlan,
+        tasks: List[EngineTaskSpec],
     ) -> EngineExecutionResult:
         if not output_path.is_file():
             if was_cancelled:
@@ -406,6 +444,23 @@ class LocustExecutionEngine(ExecutionEngine):
                         "forced_termination": forced_termination,
                         "returncode": returncode,
                         "process_pid": worker_pid,
+                        "allocation_mode": "fixed_count",
+                        "requested_virtual_users": plan.allocated_virtual_users,
+                        "configured_virtual_users": plan.configured_virtual_users,
+                        "actual_spawned_virtual_users": 0,
+                        "spawning_completed": False,
+                        "allocation_verified": False,
+                        "workflow_allocations": [
+                            {
+                                "task_id": t.task_id,
+                                "workflow_id": str(t.workflow_id),
+                                "persona_name": t.persona_name or t.task_id[:8],
+                                "requested_virtual_users": t.virtual_users,
+                                "actual_spawned_virtual_users": 0,
+                                "exact_match": False,
+                            }
+                            for t in tasks
+                        ],
                     },
                 )
             raise EngineExecutionFailedError(
@@ -449,6 +504,9 @@ class LocustExecutionEngine(ExecutionEngine):
             metadata = dict(payload.get("metadata") or {})
             metadata["forced_termination"] = forced_termination
             metadata.setdefault("process_pid", worker_pid)
+            metadata.setdefault("configured_virtual_users", plan.configured_virtual_users)
+            metadata.setdefault("strict_allocation", plan.strict_allocation)
+            metadata.setdefault("under_allocated", plan.allocated_virtual_users < plan.configured_virtual_users)
 
             return EngineExecutionResult(
                 engine_type=self.engine_type,
@@ -513,6 +571,8 @@ class LocustExecutionEngine(ExecutionEngine):
                 "test_run_id": str(test_run_id),
                 "target_base_url": plan.target_base_url,
                 "virtual_users": plan.virtual_users,
+                "allocated_virtual_users": plan.allocated_virtual_users,
+                "configured_virtual_users": plan.configured_virtual_users,
                 "duration_seconds": plan.duration_seconds,
                 "ramp_up_seconds": plan.ramp_up_seconds,
                 "spawn_rate": plan.spawn_rate,
@@ -629,6 +689,8 @@ class LocustExecutionEngine(ExecutionEngine):
                 was_cancelled=handle.cancel_requested,
                 forced_termination=forced_termination,
                 fallback_started_at=started_at,
+                plan=plan,
+                tasks=tasks,
             )
 
             logger.info(

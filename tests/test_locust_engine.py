@@ -86,7 +86,9 @@ def test_locust_valid_configuration_builds_declarative_plan():
 
     plan = engine.build_validated_plan("https://target.example.com", [task], snap)
     assert plan.target_base_url == "https://target.example.com"
-    assert plan.virtual_users == 50
+    assert plan.virtual_users == 25
+    assert plan.allocated_virtual_users == 25
+    assert plan.configured_virtual_users == 50
     assert plan.duration_seconds == 120
     assert plan.ramp_up_seconds == 10
     assert plan.spawn_rate == 5.0

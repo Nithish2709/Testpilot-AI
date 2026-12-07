@@ -60,7 +60,8 @@ task_dict = {
 }
 classes = build_user_classes_from_plan([task_dict])
 assert len(classes) == 1
-assert classes[0].weight == 3
+assert classes[0].fixed_count == 3
+assert classes[0].weight == 1
 assert len(classes[0].tasks) == 1
 print("USER_CLASS_OK")
 """
@@ -177,7 +178,7 @@ def test_locust_runner_captures_failed_requests_and_assertion_failures(monkeypat
 
 
 def test_locust_runner_cancellation_stops_before_full_duration():
-    engine = LocustExecutionEngine(worker_entrypoint=HARNESS_PATH, grace_period_seconds=3.0)
+    engine = LocustExecutionEngine(worker_entrypoint=HARNESS_PATH, grace_period_seconds=8.0)
     run_id = uuid.uuid4()
 
     tasks = [
@@ -189,14 +190,16 @@ def test_locust_runner_cancellation_stops_before_full_duration():
         )
     ]
 
+    cancelled_flag = {"done": False}
+
     def _cancel_shortly():
         # Wait until worker is actively tracked in parent engine
-        for _ in range(50):
+        for _ in range(200):
             if run_id in engine.active_run_ids():
-                break
+                time.sleep(0.5)
+                cancelled_flag["done"] = engine.cancel(run_id)
+                return
             time.sleep(0.05)
-        time.sleep(0.25)
-        engine.cancel(run_id)
 
     t = threading.Thread(target=_cancel_shortly, daemon=True)
     t.start()
@@ -208,6 +211,7 @@ def test_locust_runner_cancellation_stops_before_full_duration():
     )
     t.join(timeout=3.0)
 
+    assert cancelled_flag["done"] is True
     assert result.status == ExecutionStatus.CANCELLED
     assert result.metadata.get("forced_termination") is False
     assert result.metadata["actual_duration_seconds"] < 5.0

@@ -105,12 +105,16 @@ class ExecutionRequest(BaseModel):
 
         if "virtual_users" in snap:
             total_vu = snap["virtual_users"]
-            if not isinstance(total_vu, int) or not (1 <= total_vu <= 500):
+            if isinstance(total_vu, bool) or not isinstance(total_vu, int) or not (1 <= total_vu <= 500):
                 raise ValueError("configuration_snapshot.virtual_users must be between 1 and 500.")
             allocated_vu = sum(t.virtual_users for t in self.tasks)
             if allocated_vu > total_vu:
                 raise ValueError(
                     f"Allocated virtual users across tasks ({allocated_vu}) exceeds snapshot limit ({total_vu})."
+                )
+            if snap.get("strict_allocation") is True and allocated_vu != total_vu:
+                raise ValueError(
+                    f"Strict allocation mismatch: allocated virtual users ({allocated_vu}) must equal snapshot total ({total_vu})."
                 )
         return self
 

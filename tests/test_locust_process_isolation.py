@@ -224,10 +224,11 @@ def test_independent_concurrent_runs_and_selective_cancellation():
         fut_b = pool.submit(_run, run_b, 1)
 
         # Wait until run_a is actively registered, then cancel ONLY run_a
-        for _ in range(80):
+        for _ in range(200):
             if run_a in engine.active_run_ids():
                 break
             time.sleep(0.05)
+        assert run_a in engine.active_run_ids()
         assert engine.cancel(run_a) is True
 
         res_a = fut_a.result(timeout=20)

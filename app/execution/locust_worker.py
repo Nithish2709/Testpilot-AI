@@ -12,6 +12,7 @@ monkey.patch_all()
 
 import argparse  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
+import importlib.util  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -27,12 +28,14 @@ from locust import HttpUser, SequentialTaskSet, between, task  # noqa: E402
 from locust.env import Environment  # noqa: E402
 from locust.event import Events  # noqa: E402
 
-# Ensure repository root is importable when invoked directly by script path
-_REPO_ROOT = str(Path(__file__).resolve().parent.parent.parent)
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
-
-from app.execution.assertions import evaluate_step_assertions  # noqa: E402
+# Load pure-Python assertions directly without triggering parent app/package imports
+_ASSERTIONS_PATH = Path(__file__).resolve().with_name("assertions.py")
+_ASSERTIONS_SPEC = importlib.util.spec_from_file_location("_locust_worker_assertions", _ASSERTIONS_PATH)
+if _ASSERTIONS_SPEC is None or _ASSERTIONS_SPEC.loader is None:
+    raise RuntimeError(f"Failed to load assertions module from {_ASSERTIONS_PATH}")
+_ASSERTIONS_MOD = importlib.util.module_from_spec(_ASSERTIONS_SPEC)
+_ASSERTIONS_SPEC.loader.exec_module(_ASSERTIONS_MOD)
+evaluate_step_assertions = _ASSERTIONS_MOD.evaluate_step_assertions  # noqa: E402
 
 
 def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
@@ -44,8 +47,9 @@ def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
 def build_user_classes_from_plan(
     tasks_data: List[Dict[str, Any]],
     http_adapter_factory: Optional[Callable[[], Any]] = None,
+    on_user_start: Optional[Callable[[str], None]] = None,
 ) -> List[type]:
-    """Construct dynamic Locust HttpUser classes from validated declarative JSON task specs."""
+    """Construct dynamic Locust HttpUser classes with exact fixed_count allocation from JSON task specs."""
     user_classes: List[type] = []
     for idx, spec in enumerate(tasks_data, start=1):
         steps = sorted(spec.get("steps") or [], key=lambda s: int(s.get("step_order", 0)))
@@ -56,8 +60,11 @@ def build_user_classes_from_plan(
         min_wait_s = max(0.01, float(exec_params.get("min_think_time_ms", 20)) / 1000.0)
         max_wait_s = max(min_wait_s, float(exec_params.get("max_think_time_ms", 50)) / 1000.0)
         task_id = str(spec["task_id"])
+        workflow_id = str(spec.get("workflow_id") or "")
         persona_label = str(spec.get("persona_name") or task_id[:8])
-        weight = int(spec.get("virtual_users", 1))
+        fixed_count = int(spec["virtual_users"])
+        if fixed_count < 1:
+            raise ValueError(f"Task '{task_id}' virtual_users must be >= 1, got {fixed_count}.")
 
         def _make_task_method(
             t_id: str,
@@ -127,8 +134,16 @@ def build_user_classes_from_plan(
             {"run_workflow": _make_task_method(task_id, persona_label, steps, default_headers, default_params)},
         )
 
-        def _make_on_start(factory: Optional[Callable[[], Any]]):
+        cls_name = f"TestPilotLocustUser_{idx}"
+
+        def _make_on_start(
+            factory: Optional[Callable[[], Any]],
+            start_cb: Optional[Callable[[str], None]],
+            user_cls_name: str,
+        ):
             def _on_start(user_self) -> None:
+                if start_cb is not None:
+                    start_cb(user_cls_name)
                 if factory is not None:
                     adapter = factory()
                     user_self.client.mount("https://", adapter)
@@ -137,13 +152,18 @@ def build_user_classes_from_plan(
             return _on_start
 
         user_cls = type(
-            f"TestPilotLocustUser_{idx}",
+            cls_name,
             (HttpUser,),
             {
-                "weight": weight,
+                "fixed_count": fixed_count,
+                "weight": 1,
                 "wait_time": between(min_wait_s, max_wait_s),
                 "tasks": [task_set_cls],
-                "on_start": _make_on_start(http_adapter_factory),
+                "on_start": _make_on_start(http_adapter_factory, on_user_start, cls_name),
+                "_testpilot_task_id": task_id,
+                "_testpilot_workflow_id": workflow_id,
+                "_testpilot_persona_name": persona_label,
+                "_testpilot_requested_virtual_users": fixed_count,
             },
         )
         user_classes.append(user_cls)
@@ -151,7 +171,11 @@ def build_user_classes_from_plan(
     return user_classes
 
 
-def _collect_metrics(stats: Any, duration_actual_s: float) -> List[Dict[str, Any]]:
+def _collect_metrics(
+    stats: Any,
+    duration_actual_s: float,
+    actual_spawned_virtual_users: int,
+) -> List[Dict[str, Any]]:
     total = stats.total
     total_requests = int(total.num_requests)
     failed_requests = int(total.num_failures)
@@ -161,6 +185,12 @@ def _collect_metrics(stats: Any, duration_actual_s: float) -> List[Dict[str, Any
         {"metric_name": "total_requests", "metric_value": float(total_requests), "unit": "count", "labels": {}},
         {"metric_name": "successful_requests", "metric_value": float(successful_requests), "unit": "count", "labels": {}},
         {"metric_name": "failed_requests", "metric_value": float(failed_requests), "unit": "count", "labels": {}},
+        {
+            "metric_name": "actual_spawned_virtual_users",
+            "metric_value": float(actual_spawned_virtual_users),
+            "unit": "count",
+            "labels": {},
+        },
         {
             "metric_name": "avg_response_time",
             "metric_value": round(float(total.avg_response_time), 3),
@@ -254,13 +284,46 @@ def run_worker_from_files(
         )
         return 2
 
-    user_classes = build_user_classes_from_plan(tasks_data, http_adapter_factory=http_adapter_factory)
+    user_classes_lock = threading.Lock()
+    started_user_counts: Dict[str, int] = {}
+
+    def _on_user_start(user_cls_name: str) -> None:
+        with user_classes_lock:
+            started_user_counts[user_cls_name] = started_user_counts.get(user_cls_name, 0) + 1
+
+    try:
+        user_classes = build_user_classes_from_plan(
+            tasks_data,
+            http_adapter_factory=http_adapter_factory,
+            on_user_start=_on_user_start,
+        )
+    except Exception as exc:
+        now = datetime.now(timezone.utc)
+        _write_json_atomic(
+            output_path,
+            {
+                "success": False,
+                "status": "failed",
+                "started_at": started_at.isoformat(),
+                "completed_at": now.isoformat(),
+                "error_code": "WORKER_INVALID_INPUT",
+                "error_message": f"Invalid task allocation specification: {exc}",
+                "metadata": {},
+            },
+        )
+        return 2
+
     events = Events()
 
     outcome_lock = threading.Lock()
     recorded_outcomes: List[Dict[str, Any]] = []
     user_errors: List[str] = []
     default_task_id = str(tasks_data[0]["task_id"])
+    requested_total_vus = sum(int(getattr(cls, "_testpilot_requested_virtual_users", cls.fixed_count)) for cls in user_classes)
+
+    spawning_completed = {"flag": False}
+    spawning_complete_counts: Dict[str, int] = {}
+    peak_user_counts: Dict[str, int] = {cls.__name__: 0 for cls in user_classes}
 
     def _on_request(
         request_type: str,
@@ -311,10 +374,31 @@ def run_worker_from_files(
     )
     runner = env.create_local_runner()
 
+    def _snapshot_live_counts() -> Dict[str, int]:
+        try:
+            current = dict(runner.user_classes_count)
+        except Exception:
+            return {}
+        with user_classes_lock:
+            for cls_name, cnt in current.items():
+                if int(cnt) > peak_user_counts.get(cls_name, 0):
+                    peak_user_counts[cls_name] = int(cnt)
+        return current
+
+    def _on_spawning_complete(user_count: int, **_kwargs: Any) -> None:
+        current = _snapshot_live_counts()
+        with user_classes_lock:
+            spawning_completed["flag"] = True
+            for cls_name, cnt in current.items():
+                spawning_complete_counts[cls_name] = int(cnt)
+
+    events.spawning_complete.add_listener(_on_spawning_complete)
+
     cancel_requested = {"flag": False}
 
     def _request_graceful_stop(*_args: Any) -> None:
         cancel_requested["flag"] = True
+        _snapshot_live_counts()
         try:
             runner.quit()
         except Exception:
@@ -331,10 +415,12 @@ def run_worker_from_files(
     def _watch_stop_and_duration() -> None:
         deadline = time.monotonic() + duration_seconds
         while True:
+            _snapshot_live_counts()
             if stop_flag_path.exists():
                 _request_graceful_stop()
                 return
             if time.monotonic() >= deadline:
+                _snapshot_live_counts()
                 try:
                     runner.quit()
                 except Exception:
@@ -387,6 +473,37 @@ def run_worker_from_files(
     total_reqs = int(env.stats.total.num_requests)
     failed_reqs = int(env.stats.total.num_failures)
 
+    with user_classes_lock:
+        workflow_allocations: List[Dict[str, Any]] = []
+        actual_total_spawned = 0
+        all_exact = spawning_completed["flag"]
+        for user_cls in user_classes:
+            cls_name = user_cls.__name__
+            req_vu = int(getattr(user_cls, "_testpilot_requested_virtual_users", user_cls.fixed_count))
+            actual_vu = (
+                int(spawning_complete_counts.get(cls_name, 0))
+                if spawning_completed["flag"]
+                else int(peak_user_counts.get(cls_name, 0))
+            )
+            started_vu = int(started_user_counts.get(cls_name, 0))
+            exact_match = actual_vu == req_vu
+            if not exact_match:
+                all_exact = False
+            actual_total_spawned += actual_vu
+            workflow_allocations.append(
+                {
+                    "task_id": str(getattr(user_cls, "_testpilot_task_id", "")),
+                    "workflow_id": str(getattr(user_cls, "_testpilot_workflow_id", "")),
+                    "persona_name": str(getattr(user_cls, "_testpilot_persona_name", "")),
+                    "user_class": cls_name,
+                    "requested_virtual_users": req_vu,
+                    "actual_spawned_virtual_users": actual_vu,
+                    "started_virtual_users": started_vu,
+                    "exact_match": exact_match,
+                }
+            )
+        allocation_verified = bool(spawning_completed["flag"] and all_exact and actual_total_spawned == requested_total_vus)
+
     if was_cancelled:
         final_status = "cancelled"
     elif user_errors and total_reqs == 0:
@@ -396,7 +513,7 @@ def run_worker_from_files(
     else:
         final_status = "completed"
 
-    metrics = _collect_metrics(env.stats, actual_duration)
+    metrics = _collect_metrics(env.stats, actual_duration, actual_total_spawned)
     _write_json_atomic(
         output_path,
         {
@@ -412,7 +529,13 @@ def run_worker_from_files(
                 "locust_version": locust.__version__,
                 "gevent_patched": True,
                 "process_pid": os.getpid(),
+                "allocation_mode": "fixed_count",
                 "virtual_users": virtual_users,
+                "requested_virtual_users": requested_total_vus,
+                "actual_spawned_virtual_users": actual_total_spawned,
+                "spawning_completed": spawning_completed["flag"],
+                "allocation_verified": allocation_verified,
+                "workflow_allocations": workflow_allocations,
                 "spawn_rate": spawn_rate,
                 "configured_duration_seconds": duration_seconds,
                 "actual_duration_seconds": round(actual_duration, 3),
