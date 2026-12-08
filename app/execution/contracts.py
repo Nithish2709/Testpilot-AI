@@ -2,9 +2,10 @@
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Union
 import uuid
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from app.core.security import validate_target_url
 
 
@@ -47,6 +48,138 @@ class EvidenceType(str, Enum):
     OTHER = "other"
 
 
+class BrowserType(str, Enum):
+    """Supported Playwright browser engines."""
+
+    CHROMIUM = "chromium"
+    FIREFOX = "firefox"
+    WEBKIT = "webkit"
+
+
+class BrowserAction(str, Enum):
+    """Supported declarative Playwright browser workflow actions."""
+
+    NAVIGATE = "navigate"
+    CLICK = "click"
+    FILL = "fill"
+    SELECT = "select"
+    CHECK = "check"
+    UNCHECK = "uncheck"
+    WAIT_FOR_ELEMENT = "wait_for_element"
+    ASSERT_VISIBLE = "assert_visible"
+    ASSERT_TEXT = "assert_text"
+    SCREENSHOT = "screenshot"
+
+
+class LocatorStrategy(str, Enum):
+    """Supported Playwright element locator strategies."""
+
+    CSS = "css"
+    XPATH = "xpath"
+    TEXT = "text"
+    ROLE = "role"
+    LABEL = "label"
+    PLACEHOLDER = "placeholder"
+    TEST_ID = "test_id"
+
+
+_UNSAFE_BROWSER_CODE_PATTERN = re.compile(
+    r"(?:^|\b)(?:javascript:|vbscript:|data:text/html|<script\b|eval\s*\(|exec\s*\(|Function\s*\(|__import__\s*\()",
+    re.IGNORECASE,
+)
+
+
+class BrowserScreenshotConfig(BaseModel):
+    """Optional screenshot capture settings attached to a browser step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    full_page: bool = False
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    capture_on_failure: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def validate_safe_filename(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Screenshot name cannot be empty.")
+        if any(sep in cleaned for sep in ("/", "\\", "..")) or "\x00" in cleaned:
+            raise ValueError("Screenshot name cannot contain path separators or traversal sequences.")
+        return cleaned
+
+
+class BrowserStepSpec(BaseModel):
+    """Strict declarative browser interaction/assertion step for Playwright workflows."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    step_id: str = Field(default_factory=lambda: str(uuid.uuid4()), min_length=1, max_length=100)
+    step_order: int = Field(ge=1, le=1000)
+    action: BrowserAction
+    url: Optional[str] = Field(default=None, max_length=2048)
+    locator_strategy: Optional[LocatorStrategy] = None
+    locator_value: Optional[str] = Field(default=None, max_length=1024)
+    input_value: Optional[str] = Field(default=None, max_length=4096)
+    expected_value: Optional[str] = Field(default=None, max_length=2048)
+    timeout_ms: Optional[int] = Field(default=None, gt=0, le=300000)
+    screenshot: Optional[BrowserScreenshotConfig] = None
+
+    @model_validator(mode="after")
+    def validate_action_parameters_and_safety(self) -> "BrowserStepSpec":
+        for field_name in ("url", "locator_value"):
+            val = getattr(self, field_name)
+            if val is not None and _UNSAFE_BROWSER_CODE_PATTERN.search(val):
+                raise ValueError(
+                    f"Browser step field '{field_name}' contains disallowed script or unsafe URI syntax."
+                )
+
+        if (self.locator_strategy is None) != (self.locator_value is None):
+            raise ValueError("Both locator_strategy and locator_value must be provided together.")
+        if self.locator_value is not None and not self.locator_value.strip():
+            raise ValueError("locator_value cannot be blank whitespace.")
+
+        locator_required_actions = {
+            BrowserAction.CLICK,
+            BrowserAction.FILL,
+            BrowserAction.SELECT,
+            BrowserAction.CHECK,
+            BrowserAction.UNCHECK,
+            BrowserAction.WAIT_FOR_ELEMENT,
+            BrowserAction.ASSERT_VISIBLE,
+            BrowserAction.ASSERT_TEXT,
+        }
+
+        if self.action == BrowserAction.NAVIGATE:
+            if not self.url or not self.url.strip():
+                raise ValueError("Browser action 'navigate' requires a non-empty 'url'.")
+            cleaned_url = self.url.strip()
+            if any(ch.isspace() for ch in cleaned_url):
+                raise ValueError("Browser navigation 'url' cannot contain whitespace characters.")
+            if cleaned_url.startswith("//"):
+                raise ValueError("Protocol-relative navigation URLs ('//...') are not permitted.")
+            self.url = cleaned_url
+
+        elif self.action in locator_required_actions:
+            if self.locator_strategy is None or not self.locator_value or not self.locator_value.strip():
+                raise ValueError(
+                    f"Browser action '{self.action.value}' requires both locator_strategy and locator_value."
+                )
+
+        if self.action in {BrowserAction.FILL, BrowserAction.SELECT}:
+            if self.input_value is None or self.input_value == "":
+                raise ValueError(f"Browser action '{self.action.value}' requires a non-empty 'input_value'.")
+
+        if self.action == BrowserAction.ASSERT_TEXT:
+            if self.expected_value is None or not self.expected_value.strip():
+                raise ValueError("Browser action 'assert_text' requires a non-empty 'expected_value'.")
+
+        return self
+
+
 class WorkflowStepSpec(BaseModel):
     """Single deterministic action/assertion step within a workflow task."""
 
@@ -69,7 +202,7 @@ class EngineTaskSpec(BaseModel):
     persona_name: Optional[str] = Field(default=None, max_length=100)
     engine_type: EngineType
     virtual_users: int = Field(default=1, ge=1, le=500)
-    steps: List[WorkflowStepSpec] = Field(min_length=1)
+    steps: List[Union[BrowserStepSpec, WorkflowStepSpec]] = Field(min_length=1)
     execution_parameters: Dict[str, Any] = Field(default_factory=dict)
 
 
