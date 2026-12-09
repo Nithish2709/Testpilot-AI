@@ -267,6 +267,8 @@ class StepOutcome(BaseModel):
 
     task_id: str
     execution_id: Optional[uuid.UUID] = None
+    step_id: Optional[str] = None
+    step_order: Optional[int] = Field(default=None, ge=1)
     test_name: str = Field(min_length=1, max_length=150)
     status: StepStatus
     latency_ms: Optional[float] = Field(default=None, ge=0.0)
@@ -275,7 +277,16 @@ class StepOutcome(BaseModel):
     expected_value: Optional[Any] = None
     actual_value: Optional[Any] = None
     evidence: List[EvidenceRef] = Field(default_factory=list)
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
     executed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @model_validator(mode="after")
+    def validate_step_timestamps(self) -> "StepOutcome":
+        if self.started_at is not None and self.completed_at is not None:
+            if self.completed_at < self.started_at:
+                raise ValueError("StepOutcome completed_at cannot precede started_at.")
+        return self
 
 
 class MetricSample(BaseModel):

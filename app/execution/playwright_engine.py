@@ -19,7 +19,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 import uuid
 from pydantic import BaseModel, Field, ValidationError
@@ -62,6 +62,8 @@ MAX_ACTION_TIMEOUT_MS = 60000
 DEFAULT_ACTION_TIMEOUT_MS = 10000
 MAX_BROWSER_CONTEXTS = 20
 MAX_WORKFLOW_STEPS = 100
+DEFAULT_FAILURE_POLICY = "stop_on_failure"
+ALLOWED_FAILURE_POLICIES: Set[str] = {"stop_on_failure", "continue_on_failure"}
 DEFAULT_WORKER_ENTRYPOINT = Path(__file__).resolve().with_name("playwright_worker.py")
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -98,8 +100,11 @@ class PlaywrightRunPlan(BaseModel):
     max_browser_contexts: int = Field(default=MAX_BROWSER_CONTEXTS, ge=1, le=MAX_BROWSER_CONTEXTS)
     allocated_contexts: int = Field(ge=1, le=MAX_BROWSER_CONTEXTS)
     isolate_contexts_per_run: bool = True
+    failure_policy: str = DEFAULT_FAILURE_POLICY
+    execute_workflow_steps: bool = True
     tasks_count: int = Field(ge=1)
     total_steps_count: int = Field(ge=1)
+    step_budget_seconds: float = Field(default=0.0, ge=0.0)
     runtime_hold_seconds: float = Field(default=0.0, ge=0.0, le=60.0)
 
 
@@ -267,6 +272,7 @@ class PlaywrightExecutionEngine(ExecutionEngine):
 
         availability = dict(self._browser_binary_checker(spec))
         if not availability.get(target_browser, False):
+            install_hint = f"Run: python -m playwright install {target_browser}"
             return EngineHealthStatus(
                 engine_type=self.engine_type,
                 engine_name=self.engine_name,
@@ -277,8 +283,8 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                     "error_code": "BROWSER_BINARY_MISSING",
                     "selected_browser": target_browser,
                     "browsers": availability,
-                    "reason": f"Selected Playwright browser binary '{target_browser}' is not installed.",
-                    "install_hint": f"Run: python -m playwright install {target_browser}",
+                    "reason": f"Selected Playwright browser binary '{target_browser}' is not installed. {install_hint}",
+                    "install_hint": install_hint,
                 },
             )
 
@@ -295,7 +301,7 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                 "supported_browsers": sorted(b.value for b in ALLOWED_BROWSER_TYPES),
                 "process_isolated": True,
                 "execution_implemented": True,
-                "workflow_execution_implemented": False,
+                "workflow_execution_implemented": True,
             },
         )
 
@@ -456,15 +462,15 @@ class PlaywrightExecutionEngine(ExecutionEngine):
 
             validated_steps.append(step)
 
-        return validated_steps
+        return sorted(validated_steps, key=lambda s: s.step_order)
 
-    def build_validated_plan(
+    def _build_validated_plan_and_tasks(
         self,
         target_base_url: str,
         tasks: List[EngineTaskSpec],
         configuration_snapshot: Dict[str, Any],
-    ) -> PlaywrightRunPlan:
-        """Validate browser configuration, step contracts, and SSRF/origin safety into a run plan."""
+    ) -> Tuple[PlaywrightRunPlan, List[Dict[str, Any]]]:
+        """Validate browser config & tasks, returning the plan plus serialized step payloads."""
         safe_url = self._validate_target_base_url(target_base_url)
 
         if not tasks:
@@ -539,6 +545,21 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                 engine_type=self.engine_type.value,
             )
 
+        raw_policy = snap.get("failure_policy", DEFAULT_FAILURE_POLICY)
+        if not isinstance(raw_policy, str) or raw_policy.strip().lower() not in ALLOWED_FAILURE_POLICIES:
+            raise InvalidExecutionConfigError(
+                "configuration_snapshot.failure_policy must be 'stop_on_failure' or 'continue_on_failure'.",
+                engine_type=self.engine_type.value,
+            )
+        failure_policy = raw_policy.strip().lower()
+
+        execute_workflow_steps = snap.get("execute_workflow_steps", True)
+        if not isinstance(execute_workflow_steps, bool):
+            raise InvalidExecutionConfigError(
+                "configuration_snapshot.execute_workflow_steps must be a boolean.",
+                engine_type=self.engine_type.value,
+            )
+
         runtime_hold_seconds = snap.get("runtime_hold_seconds", 0.0)
         if (
             not isinstance(runtime_hold_seconds, (int, float))
@@ -551,9 +572,25 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             )
 
         total_steps = 0
+        total_step_budget_ms = 0
+        serialized_tasks: List[Dict[str, Any]] = []
         for task in tasks:
             validated_steps = self._validate_task(task, safe_url)
             total_steps += len(validated_steps)
+            task_ms = sum(
+                (s.timeout_ms or (nav_timeout if s.action == BrowserAction.NAVIGATE else action_timeout))
+                for s in validated_steps
+            )
+            total_step_budget_ms += task_ms * task.virtual_users
+            serialized_tasks.append(
+                {
+                    "task_id": task.task_id,
+                    "workflow_id": str(task.workflow_id),
+                    "persona_name": task.persona_name,
+                    "virtual_users": task.virtual_users,
+                    "steps": [s.model_dump(mode="json") for s in validated_steps],
+                }
+            )
 
         allocated_contexts = sum(t.virtual_users for t in tasks)
         if allocated_contexts > max_contexts:
@@ -575,7 +612,7 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                     engine_type=self.engine_type.value,
                 )
 
-        return PlaywrightRunPlan(
+        plan = PlaywrightRunPlan(
             target_base_url=safe_url,
             browser_type=browser_type,
             headless=headless,
@@ -584,10 +621,24 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             max_browser_contexts=max_contexts,
             allocated_contexts=allocated_contexts,
             isolate_contexts_per_run=True,
+            failure_policy=failure_policy,
+            execute_workflow_steps=execute_workflow_steps,
             tasks_count=len(tasks),
             total_steps_count=total_steps,
+            step_budget_seconds=round(total_step_budget_ms / 1000.0, 3),
             runtime_hold_seconds=float(runtime_hold_seconds),
         )
+        return plan, serialized_tasks
+
+    def build_validated_plan(
+        self,
+        target_base_url: str,
+        tasks: List[EngineTaskSpec],
+        configuration_snapshot: Dict[str, Any],
+    ) -> PlaywrightRunPlan:
+        """Validate browser configuration, step contracts, and SSRF/origin safety into a run plan."""
+        plan, _ = self._build_validated_plan_and_tasks(target_base_url, tasks, configuration_snapshot)
+        return plan
 
     def validate_configuration(
         self,
@@ -718,7 +769,10 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             metadata.setdefault("process_pid", worker_pid)
             metadata.setdefault("browser_type", plan.browser_type.value)
             metadata.setdefault("headless", plan.headless)
-            metadata.setdefault("workflow_execution_implemented", False)
+            metadata.setdefault("allocated_contexts", plan.allocated_contexts)
+            metadata.setdefault("failure_policy", plan.failure_policy)
+            metadata.setdefault("workflow_execution_implemented", True)
+            metadata.setdefault("worker_status", status_enum.value)
 
             return EngineExecutionResult(
                 engine_type=self.engine_type,
@@ -757,7 +811,7 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                 error_code="PLAYWRIGHT_PACKAGE_MISSING",
             )
 
-        plan = self.build_validated_plan(target_base_url, tasks, configuration_snapshot)
+        plan, serialized_tasks = self._build_validated_plan_and_tasks(target_base_url, tasks, configuration_snapshot)
 
         health = self.health_check(browser_type=plan.browser_type)
         if not health.available:
@@ -779,7 +833,7 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                     started_at=started_at,
                     completed_at=max(started_at, now),
                     error_message="Execution cancelled prior to browser worker startup.",
-                    metadata={"runtime_ready": False, "workflow_execution_implemented": False},
+                    metadata={"runtime_ready": False, "workflow_execution_implemented": True},
                 )
 
         with tempfile.TemporaryDirectory(prefix=f"tp_pw_{test_run_id.hex[:8]}_") as tmp_dir:
@@ -788,9 +842,9 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             output_path = tmp_path / "output.json"
             stop_flag_path = tmp_path / "stop.flag"
 
-            # Never write workflow step input_value/cookies/secrets into worker IPC in Phase 3.2
             ipc_payload = {
                 "test_run_id": str(test_run_id),
+                "target_base_url": plan.target_base_url,
                 "browser_type": plan.browser_type.value,
                 "headless": plan.headless,
                 "navigation_timeout_ms": plan.navigation_timeout_ms,
@@ -798,7 +852,10 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                 "max_browser_contexts": plan.max_browser_contexts,
                 "allocated_contexts": plan.allocated_contexts,
                 "isolate_contexts_per_run": plan.isolate_contexts_per_run,
+                "failure_policy": plan.failure_policy,
+                "execute_workflow_steps": plan.execute_workflow_steps,
                 "runtime_hold_seconds": plan.runtime_hold_seconds,
+                "tasks": serialized_tasks,
             }
             input_path.write_text(json.dumps(ipc_payload), encoding="utf-8")
 
@@ -841,7 +898,8 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             with self._lock:
                 self._active_workers[test_run_id] = handle
 
-            hard_deadline = time.monotonic() + self._startup_timeout_seconds + plan.runtime_hold_seconds
+            budget = plan.step_budget_seconds if self._startup_timeout_seconds >= 5.0 else 0.0
+            hard_deadline = time.monotonic() + self._startup_timeout_seconds + plan.runtime_hold_seconds + budget
             cancel_deadline: Optional[float] = None
             timed_out = False
             forced_termination = False

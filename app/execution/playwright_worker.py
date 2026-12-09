@@ -1,20 +1,49 @@
-"""Dedicated OS child-process worker for Playwright browser runtime management (Phase 3.2).
+"""Dedicated OS child-process worker for Playwright browser workflow execution (Phase 3.3).
 
-Runs Playwright in a separate process, launches a single browser instance, creates
-isolated BrowserContexts and Pages, performs clean teardown, and communicates
-strictly via atomic JSON files (no pickle, eval, or exec).
+Runs Playwright in a separate OS process, launches a single browser instance, creates
+isolated BrowserContexts and Pages, executes validated declarative browser actions
+(navigate, click, fill, select, check, uncheck, wait_for_element) in ascending
+step_order with SSRF/origin guards and failure policies, and closes all resources
+cleanly. Communicates strictly via atomic JSON files (no pickle, eval, or exec).
 """
 
 import argparse
 from datetime import datetime, timezone
+import importlib.metadata
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import signal
+import sys
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import urljoin, urlparse
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from app.core.exceptions import SSRFBlockedError  # noqa: E402
+from app.core.security import validate_target_url  # noqa: E402
+
+SUPPORTED_RUNTIME_ACTIONS: Set[str] = {
+    "navigate",
+    "click",
+    "fill",
+    "select",
+    "check",
+    "uncheck",
+    "wait_for_element",
+}
+ALLOWED_FAILURE_POLICIES: Set[str] = {"stop_on_failure", "continue_on_failure"}
+_ROLE_NAME_RE = re.compile(r"^([a-zA-Z0-9_-]+)\s*\[\s*name\s*=\s*(['\"])(.*?)\2\s*\]$")
+
+
+class _UnsupportedRuntimeActionError(RuntimeError):
+    """Raised when a step uses a browser action not implemented in Phase 3.3."""
 
 
 def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
@@ -23,11 +52,12 @@ def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
-def _sanitize_error_message(exc: BaseException) -> str:
-    """Return a concise exception summary without filesystem path leakage."""
+def _sanitize_error_message(exc: BaseException, secret_text: Optional[str] = None) -> str:
+    """Return a concise exception summary without filesystem path or sensitive input leakage."""
     raw = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-    # Strip Windows/POSIX home paths if present in Playwright stderr excerpts
     cleaned = raw.split("Executable doesn't exist")[0].strip() if "Executable doesn't exist" in raw else raw
+    if secret_text and len(secret_text) > 0:
+        cleaned = cleaned.replace(secret_text, "[REDACTED]")
     if not cleaned:
         cleaned = type(exc).__name__
     return f"{type(exc).__name__}: {cleaned[:300]}"
@@ -39,13 +69,134 @@ def _default_playwright_context_manager():
     return sync_playwright()
 
 
+def _validate_and_resolve_navigation_url(raw_url: str, target_base_url: str) -> str:
+    """Validate scheme, same-origin boundary, and SSRF protections prior to page.goto()."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise ValueError("Navigation step requires a non-empty URL or path.")
+    if any(ch.isspace() for ch in cleaned):
+        raise ValueError("Navigation URL cannot contain whitespace characters.")
+    if cleaned.startswith("//"):
+        raise ValueError("Protocol-relative URLs are not permitted.")
+
+    parsed_raw = urlparse(cleaned)
+    parsed_base = urlparse(target_base_url)
+
+    if parsed_raw.scheme or parsed_raw.netloc:
+        if parsed_raw.scheme.lower() not in {"http", "https"}:
+            raise ValueError(f"Unsupported navigation scheme '{parsed_raw.scheme}'.")
+        if (
+            parsed_raw.scheme.lower() != parsed_base.scheme.lower()
+            or parsed_raw.netloc.lower() != parsed_base.netloc.lower()
+        ):
+            raise ValueError("Cross-origin navigation is unauthorized; must match target_base_url origin.")
+        resolved_url = cleaned
+    else:
+        if not cleaned.startswith("/"):
+            raise ValueError("Relative navigation path must start with '/'.")
+        resolved_url = urljoin(f"{parsed_base.scheme}://{parsed_base.netloc}", cleaned)
+
+    validate_target_url(resolved_url, resolve_dns=True)
+    return resolved_url
+
+
+def _resolve_locator(page: Any, strategy: str, value: str) -> Any:
+    """Resolve a Playwright Locator using a declared safe LocatorStrategy."""
+    norm = (strategy or "").strip().lower()
+    if norm == "css":
+        return page.locator(value)
+    if norm == "xpath":
+        return page.locator(value if value.startswith("xpath=") else f"xpath={value}")
+    if norm == "text":
+        return page.get_by_text(value)
+    if norm == "role":
+        match = _ROLE_NAME_RE.match(value.strip())
+        if match:
+            return page.get_by_role(match.group(1), name=match.group(3))
+        return page.get_by_role(value.strip())
+    if norm == "label":
+        return page.get_by_label(value)
+    if norm == "placeholder":
+        return page.get_by_placeholder(value)
+    if norm == "test_id":
+        return page.get_by_test_id(value)
+    raise ValueError(f"Unsupported locator strategy '{strategy}'.")
+
+
+def _execute_browser_step(
+    page: Any,
+    step: Dict[str, Any],
+    target_base_url: str,
+    nav_timeout_ms: int,
+    action_timeout_ms: int,
+) -> None:
+    """Execute a single Phase 3.3 declarative browser step against a Playwright Page."""
+    action = str(step.get("action") or "").strip().lower()
+    if action not in SUPPORTED_RUNTIME_ACTIONS:
+        raise _UnsupportedRuntimeActionError(
+            f"Browser action '{action}' is not implemented in Phase 3.3."
+        )
+
+    step_timeout_ms = float(
+        step.get("timeout_ms") or (nav_timeout_ms if action == "navigate" else action_timeout_ms)
+    )
+
+    if action == "navigate":
+        resolved_url = _validate_and_resolve_navigation_url(str(step.get("url") or ""), target_base_url)
+        page.goto(resolved_url, timeout=step_timeout_ms, wait_until="domcontentloaded")
+        return
+
+    strategy = str(step.get("locator_strategy") or "")
+    locator_value = str(step.get("locator_value") or "")
+    if not strategy or not locator_value:
+        raise ValueError(f"Action '{action}' requires both locator_strategy and locator_value.")
+
+    locator = _resolve_locator(page, strategy, locator_value)
+
+    if action == "click":
+        locator.click(timeout=step_timeout_ms)
+    elif action == "fill":
+        if step.get("input_value") is None or step.get("input_value") == "":
+            raise ValueError("Action 'fill' requires non-empty input_value.")
+        locator.fill(str(step["input_value"]), timeout=step_timeout_ms)
+    elif action == "select":
+        if step.get("input_value") is None or step.get("input_value") == "":
+            raise ValueError("Action 'select' requires non-empty input_value.")
+        locator.select_option(str(step["input_value"]), timeout=step_timeout_ms)
+    elif action == "check":
+        locator.check(timeout=step_timeout_ms)
+    elif action == "uncheck":
+        locator.uncheck(timeout=step_timeout_ms)
+    elif action == "wait_for_element":
+        locator.wait_for(state="visible", timeout=step_timeout_ms)
+
+
+def _expand_context_assignments(
+    tasks_data: List[Dict[str, Any]],
+    allocated_contexts: int,
+) -> List[Tuple[int, Dict[str, Any], List[Dict[str, Any]]]]:
+    """Map each isolated context index to its task and sorted steps."""
+    assignments: List[Tuple[int, Dict[str, Any], List[Dict[str, Any]]]] = []
+    ctx_idx = 0
+    for task in tasks_data:
+        sorted_steps = sorted(task.get("steps") or [], key=lambda s: int(s.get("step_order", 0)))
+        count = max(1, int(task.get("virtual_users", 1)))
+        for _ in range(count):
+            if ctx_idx >= allocated_contexts:
+                break
+            assignments.append((ctx_idx, task, sorted_steps))
+            ctx_idx += 1
+    return assignments
+
+
 def run_worker_from_files(
     input_path: Path,
     output_path: Path,
     stop_flag_path: Path,
     playwright_cm_factory: Optional[Callable[[], Any]] = None,
+    context_init_hook: Optional[Callable[[Any, int], None]] = None,
 ) -> int:
-    """Execute Playwright browser & context lifecycle in this isolated OS process."""
+    """Execute Playwright browser lifecycle and Phase 3.3 workflow actions in an isolated OS process."""
     started_at = datetime.now(timezone.utc)
     start_mono = time.monotonic()
 
@@ -54,12 +205,18 @@ def run_worker_from_files(
         browser_type = str(plan_data.get("browser_type") or "chromium").strip().lower()
         if browser_type not in {"chromium", "firefox", "webkit"}:
             raise ValueError(f"Unsupported browser_type '{browser_type}'.")
+        target_base_url = str(plan_data.get("target_base_url") or "")
         headless = bool(plan_data.get("headless", True))
         nav_timeout_ms = int(plan_data.get("navigation_timeout_ms", 30000))
         action_timeout_ms = int(plan_data.get("action_timeout_ms", 10000))
         allocated_contexts = int(plan_data["allocated_contexts"])
         max_contexts = int(plan_data.get("max_browser_contexts", 20))
+        failure_policy = str(plan_data.get("failure_policy") or "stop_on_failure").strip().lower()
+        if failure_policy not in ALLOWED_FAILURE_POLICIES:
+            raise ValueError(f"Unsupported failure_policy '{failure_policy}'.")
         runtime_hold_seconds = max(0.0, float(plan_data.get("runtime_hold_seconds", 0.0)))
+        execute_workflow_steps = bool(plan_data.get("execute_workflow_steps", True))
+        tasks_data = list(plan_data.get("tasks") or [])
         if allocated_contexts < 1 or allocated_contexts > max_contexts:
             raise ValueError(f"allocated_contexts ({allocated_contexts}) out of bounds (1..{max_contexts}).")
     except Exception as exc:
@@ -93,10 +250,11 @@ def run_worker_from_files(
                 "error_message": None,
                 "metadata": {
                     "runtime_ready": False,
-                    "workflow_execution_implemented": False,
+                    "workflow_execution_implemented": True,
                     "browser_type": browser_type,
                     "headless": headless,
                     "process_pid": os.getpid(),
+                    "allocated_contexts": allocated_contexts,
                     "contexts_created": 0,
                     "pages_created": 0,
                     "contexts_closed": 0,
@@ -104,6 +262,12 @@ def run_worker_from_files(
                     "browser_closed": True,
                     "playwright_stopped": True,
                     "isolated_contexts_per_run": True,
+                    "failure_policy": failure_policy,
+                    "total_steps": 0,
+                    "successful_steps": 0,
+                    "failed_steps": 0,
+                    "skipped_steps": 0,
+                    "worker_status": "cancelled",
                 },
             },
         )
@@ -145,6 +309,7 @@ def run_worker_from_files(
     browser = None
     contexts: List[Any] = []
     pages: List[Any] = []
+    step_outcomes: List[Dict[str, Any]] = []
 
     contexts_closed = 0
     pages_closed = 0
@@ -157,8 +322,6 @@ def run_worker_from_files(
 
     try:
         try:
-            import importlib.metadata
-
             playwright_version = importlib.metadata.version("playwright")
         except Exception:
             playwright_version = None
@@ -191,9 +354,10 @@ def run_worker_from_files(
                     cancel_requested.set()
                     break
                 try:
-                    # Explicit fresh context with zero shared storage/cookies across runs or contexts
                     ctx = browser.new_context()
                     contexts.append(ctx)
+                    if context_init_hook is not None:
+                        context_init_hook(ctx, idx)
                     page = ctx.new_page()
                     page.set_default_navigation_timeout(float(nav_timeout_ms))
                     page.set_default_timeout(float(action_timeout_ms))
@@ -205,6 +369,102 @@ def run_worker_from_files(
                         f"{_sanitize_error_message(exc)}"
                     )
                     break
+
+        if error_code is None and not cancel_requested.is_set() and execute_workflow_steps and tasks_data:
+            assignments = _expand_context_assignments(tasks_data, len(pages))
+            for ctx_idx, task, sorted_steps in assignments:
+                task_id = str(task.get("task_id") or "")
+                persona_name = str(task.get("persona_name") or task_id[:8] or f"ctx-{ctx_idx}")
+                page = pages[ctx_idx]
+                halted_by_failure = False
+
+                for step in sorted_steps:
+                    step_id = str(step.get("step_id") or f"{task_id}-step-{step.get('step_order')}")
+                    step_order = int(step.get("step_order", 1))
+                    action_label = str(step.get("action") or "action")
+                    test_name = f"{persona_name}:{step_order}:{action_label}"[:150]
+
+                    if cancel_requested.is_set() or stop_flag_path.exists():
+                        cancel_requested.set()
+                        now_step = datetime.now(timezone.utc)
+                        step_outcomes.append(
+                            {
+                                "task_id": task_id,
+                                "step_id": step_id,
+                                "step_order": step_order,
+                                "test_name": test_name,
+                                "status": "skipped",
+                                "latency_ms": 0.0,
+                                "error_message": "Skipped due to execution cancellation.",
+                                "started_at": now_step.isoformat(),
+                                "completed_at": now_step.isoformat(),
+                                "executed_at": now_step.isoformat(),
+                            }
+                        )
+                        continue
+
+                    if halted_by_failure:
+                        now_step = datetime.now(timezone.utc)
+                        step_outcomes.append(
+                            {
+                                "task_id": task_id,
+                                "step_id": step_id,
+                                "step_order": step_order,
+                                "test_name": test_name,
+                                "status": "skipped",
+                                "latency_ms": 0.0,
+                                "error_message": "Skipped due to failure_policy='stop_on_failure' after prior step failure.",
+                                "started_at": now_step.isoformat(),
+                                "completed_at": now_step.isoformat(),
+                                "executed_at": now_step.isoformat(),
+                            }
+                        )
+                        continue
+
+                    step_started_at = datetime.now(timezone.utc)
+                    step_mono = time.monotonic()
+                    step_err: Optional[str] = None
+                    step_status = "passed"
+                    secret_input = step.get("input_value")
+                    try:
+                        _execute_browser_step(
+                            page=page,
+                            step=step,
+                            target_base_url=target_base_url,
+                            nav_timeout_ms=nav_timeout_ms,
+                            action_timeout_ms=action_timeout_ms,
+                        )
+                    except SSRFBlockedError as exc:
+                        step_status = "failed"
+                        step_err = f"SSRFBlockedError: {exc.message}"
+                    except Exception as exc:
+                        step_status = "failed"
+                        step_err = _sanitize_error_message(
+                            exc, secret_text=str(secret_input) if secret_input is not None else None
+                        )
+
+                    step_completed_at = datetime.now(timezone.utc)
+                    if step_completed_at < step_started_at:
+                        step_completed_at = step_started_at
+                    step_latency_ms = round(max(0.0, (time.monotonic() - step_mono) * 1000.0), 3)
+
+                    step_outcomes.append(
+                        {
+                            "task_id": task_id,
+                            "step_id": step_id,
+                            "step_order": step_order,
+                            "test_name": test_name,
+                            "status": step_status,
+                            "latency_ms": step_latency_ms,
+                            "error_message": step_err,
+                            "started_at": step_started_at.isoformat(),
+                            "completed_at": step_completed_at.isoformat(),
+                            "executed_at": step_completed_at.isoformat(),
+                        }
+                    )
+
+                    if step_status == "failed" and failure_policy == "stop_on_failure":
+                        halted_by_failure = True
 
         if error_code is None and not cancel_requested.is_set() and runtime_hold_seconds > 0:
             hold_deadline = time.monotonic() + runtime_hold_seconds
@@ -249,6 +509,11 @@ def run_worker_from_files(
         completed_at = started_at
     duration_ms = round(max(0.1, (time.monotonic() - start_mono) * 1000.0), 3)
 
+    total_steps = len(step_outcomes)
+    successful_steps = sum(1 for o in step_outcomes if o["status"] == "passed")
+    failed_steps = sum(1 for o in step_outcomes if o["status"] in {"failed", "error"})
+    skipped_steps = sum(1 for o in step_outcomes if o["status"] == "skipped")
+
     was_cancelled = cancel_requested.is_set() or stop_flag_path.exists()
     if error_code is not None and not was_cancelled:
         _write_json_atomic(
@@ -258,16 +523,18 @@ def run_worker_from_files(
                 "status": "failed",
                 "started_at": started_at.isoformat(),
                 "completed_at": completed_at.isoformat(),
+                "step_outcomes": step_outcomes,
                 "error_code": error_code,
                 "error_message": error_message,
                 "metadata": {
                     "runtime_ready": False,
-                    "workflow_execution_implemented": False,
+                    "workflow_execution_implemented": True,
                     "playwright_version": playwright_version,
                     "browser_type": browser_type,
                     "headless": headless,
                     "process_pid": os.getpid(),
                     "browser_process_count": 1 if browser is not None else 0,
+                    "allocated_contexts": allocated_contexts,
                     "contexts_created": len(contexts),
                     "pages_created": len(pages),
                     "contexts_closed": contexts_closed,
@@ -275,12 +542,31 @@ def run_worker_from_files(
                     "browser_closed": browser_closed,
                     "playwright_stopped": playwright_stopped,
                     "isolated_contexts_per_run": True,
+                    "failure_policy": failure_policy,
+                    "total_steps": total_steps,
+                    "successful_steps": successful_steps,
+                    "failed_steps": failed_steps,
+                    "skipped_steps": skipped_steps,
+                    "execution_duration_ms": duration_ms,
+                    "worker_status": "failed",
                 },
             },
         )
         return 1
 
-    final_status = "cancelled" if was_cancelled else "completed"
+    if was_cancelled:
+        final_status = "cancelled"
+        result_err_msg = None
+    elif failed_steps == 0 and skipped_steps == 0:
+        final_status = "completed"
+        result_err_msg = None
+    elif successful_steps > 0 and failed_steps > 0:
+        final_status = "partial"
+        result_err_msg = next((o["error_message"] for o in step_outcomes if o.get("error_message")), None)
+    else:
+        final_status = "failed"
+        result_err_msg = next((o["error_message"] for o in step_outcomes if o.get("error_message")), "Browser workflow steps failed.")
+
     metrics = [
         {
             "metric_name": "browser_contexts_created",
@@ -295,7 +581,31 @@ def run_worker_from_files(
             "labels": {"browser_type": browser_type},
         },
         {
-            "metric_name": "runtime_duration_ms",
+            "metric_name": "browser_steps_total",
+            "metric_value": float(total_steps),
+            "unit": "count",
+            "labels": {"browser_type": browser_type},
+        },
+        {
+            "metric_name": "browser_steps_passed",
+            "metric_value": float(successful_steps),
+            "unit": "count",
+            "labels": {"browser_type": browser_type},
+        },
+        {
+            "metric_name": "browser_steps_failed",
+            "metric_value": float(failed_steps),
+            "unit": "count",
+            "labels": {"browser_type": browser_type},
+        },
+        {
+            "metric_name": "browser_steps_skipped",
+            "metric_value": float(skipped_steps),
+            "unit": "count",
+            "labels": {"browser_type": browser_type},
+        },
+        {
+            "metric_name": "execution_duration_ms",
             "metric_value": duration_ms,
             "unit": "ms",
             "labels": {"browser_type": browser_type},
@@ -305,22 +615,23 @@ def run_worker_from_files(
     _write_json_atomic(
         output_path,
         {
-            "success": True,
+            "success": final_status != "failed" or total_steps > 0,
             "status": final_status,
             "started_at": started_at.isoformat(),
             "completed_at": completed_at.isoformat(),
-            "step_outcomes": [],
+            "step_outcomes": step_outcomes,
             "metrics": metrics,
             "error_code": None,
-            "error_message": None,
+            "error_message": result_err_msg,
             "metadata": {
                 "runtime_ready": not was_cancelled,
-                "workflow_execution_implemented": False,
+                "workflow_execution_implemented": True,
                 "playwright_version": playwright_version,
                 "browser_type": browser_type,
                 "headless": headless,
                 "process_pid": os.getpid(),
                 "browser_process_count": 1 if browser is not None else 0,
+                "allocated_contexts": allocated_contexts,
                 "contexts_created": len(contexts),
                 "pages_created": len(pages),
                 "contexts_closed": contexts_closed,
@@ -328,7 +639,14 @@ def run_worker_from_files(
                 "browser_closed": browser_closed,
                 "playwright_stopped": playwright_stopped,
                 "isolated_contexts_per_run": True,
+                "failure_policy": failure_policy,
+                "total_steps": total_steps,
+                "successful_steps": successful_steps,
+                "failed_steps": failed_steps,
+                "skipped_steps": skipped_steps,
                 "runtime_duration_ms": duration_ms,
+                "execution_duration_ms": duration_ms,
+                "worker_status": final_status,
             },
         },
     )
@@ -336,9 +654,9 @@ def run_worker_from_files(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="TestPilot AI Isolated Playwright Runtime Worker")
-    parser.add_argument("--input", required=True, help="Path to JSON runtime configuration")
-    parser.add_argument("--output", required=True, help="Path to JSON runtime output")
+    parser = argparse.ArgumentParser(description="TestPilot AI Isolated Playwright Workflow Worker")
+    parser.add_argument("--input", required=True, help="Path to JSON workflow runtime configuration")
+    parser.add_argument("--output", required=True, help="Path to JSON execution output")
     parser.add_argument("--stop-flag", required=True, help="Path to graceful stop flag file")
     args = parser.parse_args()
     return run_worker_from_files(Path(args.input), Path(args.output), Path(args.stop_flag))

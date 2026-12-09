@@ -137,12 +137,13 @@ def test_real_chromium_launch_multiple_isolated_contexts_and_clean_teardown():
             "max_browser_contexts": 5,
             "navigation_timeout_ms": 30000,
             "action_timeout_ms": 10000,
+            "execute_workflow_steps": False,
         },
     )
 
     assert res.status == ExecutionStatus.COMPLETED
     assert res.metadata["runtime_ready"] is True
-    assert res.metadata["workflow_execution_implemented"] is False
+    assert res.metadata["workflow_execution_implemented"] is True
     assert res.metadata["browser_type"] == "chromium"
     assert res.metadata["headless"] is True
     assert res.metadata["process_pid"] != os.getpid()
@@ -495,24 +496,30 @@ def test_forced_termination_when_graceful_cancel_is_ignored(tmp_path: Path):
         browser_binary_checker=lambda _: {"chromium": True, "firefox": False, "webkit": False},
     )
     run_id = uuid.uuid4()
+    finished = threading.Event()
+    cancelled = {"ok": False}
 
     def _cancel():
-        for _ in range(200):
+        while not finished.is_set():
             if run_id in engine.active_run_ids():
-                engine.cancel(run_id)
+                cancelled["ok"] = engine.cancel(run_id)
                 return
             time.sleep(0.05)
 
     t = threading.Thread(target=_cancel, daemon=True)
     t.start()
-    res = engine.execute(
-        test_run_id=run_id,
-        target_base_url="https://authorized-app.example.com",
-        tasks=[_pw_task(contexts=1)],
-        configuration_snapshot={"browser_type": "chromium"},
-    )
-    t.join(timeout=3.0)
+    try:
+        res = engine.execute(
+            test_run_id=run_id,
+            target_base_url="https://authorized-app.example.com",
+            tasks=[_pw_task(contexts=1)],
+            configuration_snapshot={"browser_type": "chromium"},
+        )
+    finally:
+        finished.set()
+        t.join(timeout=3.0)
 
+    assert cancelled["ok"] is True
     assert res.status == ExecutionStatus.CANCELLED
     assert res.metadata["forced_termination"] is True
     assert engine.active_run_ids() == []

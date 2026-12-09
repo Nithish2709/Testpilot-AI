@@ -53,28 +53,30 @@ Future phases implement concrete adapters without altering `ExecutionManager`, A
     - When `configuration_snapshot.strict_allocation=True` or `configuration_snapshot.locust_virtual_users` is explicitly set, under-allocation (`allocated != target`) is **rejected** before execution with `InvalidExecutionConfigError`.
 - **Verification Telemetry**: The worker captures Locust's live `runner.user_classes_count` (on `events.spawning_complete` and polling snapshots) plus per-class `on_start` counts and exposes `workflow_allocations`, `requested_virtual_users`, `actual_spawned_virtual_users`, `spawning_completed`, and `allocation_verified` inside `EngineExecutionResult.metadata` (plus `actual_spawned_virtual_users` in `MetricSample`). Requested counts are never copied as actual counts.
 
-### 2. Playwright Browser Engine (`app/execution/playwright_engine.py` & `app/execution/playwright_worker.py` — Phase 3.2 Runtime Foundation)
+### 2. Playwright Browser Engine (`app/execution/playwright_engine.py` & `app/execution/playwright_worker.py` — Phase 3.3 Workflow Actions)
 - **`PlaywrightExecutionEngine`** subclasses `ExecutionEngine` for `EngineType.PLAYWRIGHT` and is registered via `register_playwright_engine(manager)`.
 - **Lazy Package & Browser Binary Availability Checks**: `health_check()` inspects `importlib.util.find_spec("playwright")`, package metadata, `browsers.json` revisions, and OS browser installation directories without importing `playwright` or launching a browser. Distinguishes `PLAYWRIGHT_PACKAGE_MISSING`, `BROWSER_BINARY_MISSING`, `BROWSER_LAUNCH_FAILED`, and `CONTEXT_CREATION_FAILED`.
-- **Browser Contracts (`app/execution/contracts.py`)**:
-  - `BrowserType`: `chromium`, `firefox`, `webkit`.
-  - `BrowserAction`: `navigate`, `click`, `fill`, `select`, `check`, `uncheck`, `wait_for_element`, `assert_visible`, `assert_text`, `screenshot`.
-  - `LocatorStrategy`: `css`, `xpath`, `text`, `role`, `label`, `placeholder`, `test_id`.
-  - `BrowserStepSpec` (`extra="forbid"`): validates `step_id`, `step_order`, required action parameters (`url`, `locator_strategy` + `locator_value`, `input_value`, `expected_value`), `BrowserScreenshotConfig`, and blocks script-injection payloads (`javascript:`, `vbscript:`, `<script`, `eval(`, `exec(`, etc.).
-- **Process-Isolated Runtime (`playwright_worker.py`)**:
+- **Supported Browser Actions (Phase 3.3)**:
+  - Executes `navigate`, `click`, `fill`, `select`, `check`, `uncheck`, and `wait_for_element` inside isolated child processes and browser contexts.
+  - All 7 `LocatorStrategy` values are supported: `css` (`page.locator`), `xpath` (`page.locator("xpath=...")`), `text` (`page.get_by_text`), `role` (`page.get_by_role`, supporting `role[name='...']` syntax), `label` (`page.get_by_label`), `placeholder` (`page.get_by_placeholder`), and `test_id` (`page.get_by_test_id`).
+  - Phase 3.4+ actions (`assert_visible`, `assert_text`, `screenshot`), DOM capture, and evidence persistence remain intentionally unimplemented in Phase 3.3.
+- **Step Ordering, Failure Policies & Results**:
+  - Workflow steps execute deterministically in ascending `step_order`, applying per-step `timeout_ms` (falling back to `navigation_timeout_ms` for `navigate` and `action_timeout_ms` for element actions).
+  - Records `StepOutcome` per step preserving `step_id`, `step_order`, `started_at`, `completed_at`, `latency_ms`, and sanitized errors.
+  - Configurable `failure_policy`:
+    - `stop_on_failure` (safe default — prevents cascading UI errors on broken page state by marking subsequent steps `skipped`).
+    - `continue_on_failure` (records step failure and executes subsequent steps).
+  - Step timeouts record `StepStatus.FAILED` cleanly without crashing the worker, distinguishing normal step failures (`EngineExecutionResult` with `partial`/`failed`) from worker crashes (`PLAYWRIGHT_WORKER_CRASHED`).
+- **Process-Isolated Runtime, Timeouts & Cancellation**:
   - `execute()` spawns `app/execution/playwright_worker.py` in a dedicated OS child process inside an isolated per-run `TemporaryDirectory` using atomic JSON IPC (`--input`, `--output`, `--stop-flag`; no `pickle`, `eval`, or `exec`).
-  - Launches **one** browser process (`chromium`, `firefox`, or `webkit`; `headless=True` by default) and creates `allocated_contexts` independent `BrowserContext` instances (`1..max_browser_contexts`) with one `Page` each, ensuring no shared cookies, `localStorage`, or `sessionStorage`.
-  - Enforces bounded `startup_timeout_seconds`, detects worker crashes (`PLAYWRIGHT_WORKER_CRASHED`), and provides isolated per-`test_run_id` cancellation (`stop.flag` + `SIGTERM` with bounded `grace_period_seconds` before forced termination).
-  - Phase 3.2 establishes the browser/context runtime lifecycle only (`workflow_execution_implemented=False`); browser workflow step execution, screenshots, and DOM evidence capture will be added in Phase 3.3.
+  - Launches **one** browser process (`chromium`, `firefox`, or `webkit`; `headless=True` by default) and creates `allocated_contexts` independent `BrowserContext` instances (`1..max_browser_contexts`) with one `Page` each (isolated cookies, `localStorage`, and `sessionStorage`).
+  - Per-`test_run_id` cancellation checks `stop.flag` / `SIGTERM` before/between steps (marking unexecuted steps `skipped` and reporting `ExecutionStatus.CANCELLED`) with a bounded `grace_period_seconds` before forced termination, always closing pages, contexts, browser, and temp files in `finally`.
 - **Configuration & Security Validation**:
-  - Validates `browser_type`, strict boolean `headless`, bounded `navigation_timeout_ms` (`1000`–`120000` ms) and `action_timeout_ms` (`500`–`60000` ms), `max_browser_contexts` (`1`–`20`), max workflow steps (`100` per task), unique `step_order`, and per-run context isolation (`isolate_contexts_per_run=True`).
-  - Preserves SSRF validation (`validate_target_url(..., resolve_dns=True)`) and restricts absolute `navigate` URLs to the authorized `target_base_url` origin (`//...` protocol-relative and cross-origin URLs are rejected).
-  - Never passes sensitive `input_value`, cookies, or headers into worker IPC or logs.
+  - Preserves SSRF validation (`validate_target_url(..., resolve_dns=True)`) and restricts `navigate` URLs to the authorized `target_base_url` origin both during parent validation and right before `page.goto()` inside the worker.
+  - Blocks script-injection payloads (`javascript:`, `vbscript:`, `<script`, `eval(`, `exec(`, etc.) and redacts/excludes `input_value` secrets from logs, errors, and outcomes.
 - **Dependency & Binary Installation**:
   - `requirements.txt` specifies `playwright>=1.45.0` (verified with installed `playwright 1.61.0` on Python `3.12.0`).
-  - Browser binaries are never downloaded automatically during application startup. Install missing engines explicitly via:
-    - `python -m playwright install chromium` (or `python -m playwright install chromium firefox webkit`)
-    - On Linux CI/Docker hosts, also run `python -m playwright install-deps chromium`.
+  - Browser binaries are never downloaded automatically during application startup (`python -m playwright install chromium` / `firefox` / `webkit`).
 
 ### 3. Registration in ExecutionManager & Celery Integration
 Register both engines in an `ExecutionManager([LocustExecutionEngine(), PlaywrightExecutionEngine()])` instance inside the worker runtime. Future Celery `execute_test_run_task()` will build an `ExecutionRequest` from `TestRun` + approved `WorkflowVersion`s, call `manager.execute(request)`, and persist `ExecutionResult` into `TestResult`, `PerformanceMetric`, `Evidence`, and `Defect` tables.
