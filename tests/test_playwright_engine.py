@@ -13,7 +13,6 @@ from app.execution import (
     BrowserScreenshotConfig,
     BrowserStepSpec,
     BrowserType,
-    EngineExecutionFailedError,
     EngineTaskSpec,
     EngineType,
     EngineUnavailableError,
@@ -112,20 +111,29 @@ def test_playwright_engine_identification():
 
 
 def test_playwright_dependency_availability_check(monkeypatch):
-    """2. Verify health_check reports available=True with metadata when Playwright is present."""
-    engine = PlaywrightExecutionEngine()
+    """2. Verify health_check validates BOTH Python package and selected browser binary."""
+    engine = PlaywrightExecutionEngine(
+        browser_binary_checker=lambda _: {"chromium": True, "firefox": False, "webkit": False}
+    )
     real_health = engine.health_check()
     assert real_health.engine_type == EngineType.PLAYWRIGHT
     assert real_health.available is True
     assert real_health.version is not None
+    assert real_health.details["workflow_execution_implemented"] is False
 
+    # Merely having the Python package without an installed binary must NOT claim available=True
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: SimpleNamespace(name=name))
     monkeypatch.setattr(importlib.metadata, "version", lambda name: "1.49.1")
-    mocked_health = engine.health_check()
-    assert mocked_health.available is True
-    assert mocked_health.version == "1.49.1"
-    assert mocked_health.details["execution_implemented"] is False
-    assert set(mocked_health.details["supported_browsers"]) == {"chromium", "firefox", "webkit"}
+    engine_no_origin = PlaywrightExecutionEngine()
+    missing_bin_health = engine_no_origin.health_check()
+    assert missing_bin_health.available is False
+    assert missing_bin_health.version == "1.49.1"
+    assert missing_bin_health.details["error_code"] == "BROWSER_BINARY_MISSING"
+
+    # When both package and browser binary are confirmed present
+    assert engine.health_check().available is True
+    assert engine.health_check().version == "1.49.1"
+    assert set(engine.health_check().details["supported_browsers"]) == {"chromium", "firefox", "webkit"}
 
 
 def test_playwright_registration_and_unregistration():
@@ -389,10 +397,43 @@ def test_unauthorized_navigation_and_ssrf_rejected():
         engine.validate_configuration("https://authorized-app.example.com", [relative_bad_task], {})
 
 
-def test_execution_result_contract_compatibility_and_no_secret_leakage(caplog):
-    """10. Verify execute() returns unimplemented error via ExecutionManager and never logs secret values."""
+def test_execution_result_contract_compatibility_and_no_secret_leakage(caplog, tmp_path):
+    """10. Verify execute() coordinates via ExecutionManager cleanly without leaking secrets."""
+    fake_worker = tmp_path / "echo_pw_worker.py"
+    fake_worker.write_text(
+        """
+import argparse, json
+from datetime import datetime, timezone
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--input", required=True)
+parser.add_argument("--output", required=True)
+parser.add_argument("--stop-flag", required=True)
+args = parser.parse_args()
+
+inp_text = Path(args.input).read_text(encoding="utf-8")
+assert "SuperSecretPassword!999" not in inp_text, "Secret leaked into worker IPC input!"
+now = datetime.now(timezone.utc).isoformat()
+Path(args.output).write_text(json.dumps({
+    "success": True,
+    "status": "completed",
+    "started_at": now,
+    "completed_at": now,
+    "step_outcomes": [],
+    "metrics": [{"metric_name": "browser_contexts_created", "metric_value": 2.0, "unit": "count", "labels": {"browser_type": "chromium"}}],
+    "metadata": {"runtime_ready": True, "workflow_execution_implemented": False, "contexts_created": 2, "contexts_closed": 2},
+}), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+
     manager = ExecutionManager()
-    engine = register_playwright_engine(manager)
+    engine = PlaywrightExecutionEngine(
+        worker_entrypoint=fake_worker,
+        browser_binary_checker=lambda _: {"chromium": True, "firefox": False, "webkit": False},
+    )
+    register_playwright_engine(manager, engine)
 
     secret_val = "SuperSecretPassword!999"
     secret_task = _valid_playwright_task(
@@ -408,14 +449,15 @@ def test_execution_result_contract_compatibility_and_no_secret_leakage(caplog):
         ]
     )
 
-    with pytest.raises(EngineExecutionFailedError) as exc_info:
-        engine.execute(
-            test_run_id=uuid.uuid4(),
-            target_base_url="https://authorized-app.example.com",
-            tasks=[secret_task],
-            configuration_snapshot={"browser_type": "chromium", "headless": True},
-        )
-    assert exc_info.value.error_code == "PLAYWRIGHT_EXECUTION_NOT_IMPLEMENTED"
+    direct_res = engine.execute(
+        test_run_id=uuid.uuid4(),
+        target_base_url="https://authorized-app.example.com",
+        tasks=[secret_task],
+        configuration_snapshot={"browser_type": "chromium", "headless": True},
+    )
+    assert direct_res.status == ExecutionStatus.COMPLETED
+    assert direct_res.metadata["runtime_ready"] is True
+    assert direct_res.metadata["workflow_execution_implemented"] is False
 
     req = ExecutionRequest(
         test_run_id=uuid.uuid4(),
@@ -425,11 +467,10 @@ def test_execution_result_contract_compatibility_and_no_secret_leakage(caplog):
         tasks=[secret_task],
     )
     agg = manager.execute(req)
-    assert agg.overall_status == ExecutionStatus.FAILED
+    assert agg.overall_status == ExecutionStatus.COMPLETED
     assert agg.engines_used == [EngineType.PLAYWRIGHT]
-    assert agg.engine_results[EngineType.PLAYWRIGHT].status == ExecutionStatus.FAILED
-    assert agg.errors[0]["error_code"] == "PLAYWRIGHT_EXECUTION_NOT_IMPLEMENTED"
-    assert secret_val not in agg.errors[0]["message"]
+    assert agg.engine_results[EngineType.PLAYWRIGHT].status == ExecutionStatus.COMPLETED
+    assert secret_val not in str(agg.model_dump())
     assert secret_val not in caplog.text
 
 

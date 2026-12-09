@@ -53,24 +53,28 @@ Future phases implement concrete adapters without altering `ExecutionManager`, A
     - When `configuration_snapshot.strict_allocation=True` or `configuration_snapshot.locust_virtual_users` is explicitly set, under-allocation (`allocated != target`) is **rejected** before execution with `InvalidExecutionConfigError`.
 - **Verification Telemetry**: The worker captures Locust's live `runner.user_classes_count` (on `events.spawning_complete` and polling snapshots) plus per-class `on_start` counts and exposes `workflow_allocations`, `requested_virtual_users`, `actual_spawned_virtual_users`, `spawning_completed`, and `allocation_verified` inside `EngineExecutionResult.metadata` (plus `actual_spawned_virtual_users` in `MetricSample`). Requested counts are never copied as actual counts.
 
-### 2. Playwright Browser Engine (`app/execution/playwright_engine.py` — Phase 3.1 Foundation)
+### 2. Playwright Browser Engine (`app/execution/playwright_engine.py` & `app/execution/playwright_worker.py` — Phase 3.2 Runtime Foundation)
 - **`PlaywrightExecutionEngine`** subclasses `ExecutionEngine` for `EngineType.PLAYWRIGHT` and is registered via `register_playwright_engine(manager)`.
-- **Lazy Dependency Checks**: `health_check()` inspects `importlib.util.find_spec("playwright")` and package metadata without importing `playwright`, ensuring application startup succeeds when Playwright is absent.
+- **Lazy Package & Browser Binary Availability Checks**: `health_check()` inspects `importlib.util.find_spec("playwright")`, package metadata, `browsers.json` revisions, and OS browser installation directories without importing `playwright` or launching a browser. Distinguishes `PLAYWRIGHT_PACKAGE_MISSING`, `BROWSER_BINARY_MISSING`, `BROWSER_LAUNCH_FAILED`, and `CONTEXT_CREATION_FAILED`.
 - **Browser Contracts (`app/execution/contracts.py`)**:
   - `BrowserType`: `chromium`, `firefox`, `webkit`.
   - `BrowserAction`: `navigate`, `click`, `fill`, `select`, `check`, `uncheck`, `wait_for_element`, `assert_visible`, `assert_text`, `screenshot`.
   - `LocatorStrategy`: `css`, `xpath`, `text`, `role`, `label`, `placeholder`, `test_id`.
   - `BrowserStepSpec` (`extra="forbid"`): validates `step_id`, `step_order`, required action parameters (`url`, `locator_strategy` + `locator_value`, `input_value`, `expected_value`), `BrowserScreenshotConfig`, and blocks script-injection payloads (`javascript:`, `vbscript:`, `<script`, `eval(`, `exec(`, etc.).
+- **Process-Isolated Runtime (`playwright_worker.py`)**:
+  - `execute()` spawns `app/execution/playwright_worker.py` in a dedicated OS child process inside an isolated per-run `TemporaryDirectory` using atomic JSON IPC (`--input`, `--output`, `--stop-flag`; no `pickle`, `eval`, or `exec`).
+  - Launches **one** browser process (`chromium`, `firefox`, or `webkit`; `headless=True` by default) and creates `allocated_contexts` independent `BrowserContext` instances (`1..max_browser_contexts`) with one `Page` each, ensuring no shared cookies, `localStorage`, or `sessionStorage`.
+  - Enforces bounded `startup_timeout_seconds`, detects worker crashes (`PLAYWRIGHT_WORKER_CRASHED`), and provides isolated per-`test_run_id` cancellation (`stop.flag` + `SIGTERM` with bounded `grace_period_seconds` before forced termination).
+  - Phase 3.2 establishes the browser/context runtime lifecycle only (`workflow_execution_implemented=False`); browser workflow step execution, screenshots, and DOM evidence capture will be added in Phase 3.3.
 - **Configuration & Security Validation**:
-  - Validates `browser_type` (`chromium`/`firefox`/`webkit`), strict boolean `headless`, bounded `navigation_timeout_ms` (`1000`–`120000` ms) and `action_timeout_ms` (`500`–`60000` ms), `max_browser_contexts` (`1`–`20`), max workflow steps (`100` per task), unique `step_order`, and per-run context isolation (`isolate_contexts_per_run=True`).
+  - Validates `browser_type`, strict boolean `headless`, bounded `navigation_timeout_ms` (`1000`–`120000` ms) and `action_timeout_ms` (`500`–`60000` ms), `max_browser_contexts` (`1`–`20`), max workflow steps (`100` per task), unique `step_order`, and per-run context isolation (`isolate_contexts_per_run=True`).
   - Preserves SSRF validation (`validate_target_url(..., resolve_dns=True)`) and restricts absolute `navigate` URLs to the authorized `target_base_url` origin (`//...` protocol-relative and cross-origin URLs are rejected).
-  - Never logs sensitive form inputs (`input_value`), cookies, authorization headers, or browser session details.
-- **Current Execution Behavior**: Phase 3.1 establishes contracts and validation only; `execute()` raises `EngineExecutionFailedError(..., error_code="PLAYWRIGHT_EXECUTION_NOT_IMPLEMENTED")` instead of launching browsers or returning fabricated results.
-- **Dependency & Binary Installation for Later Execution Phases (Phase 3.2+)**:
-  - `requirements.txt` specifies `playwright>=1.45.0` (compatible with Python 3.12+; verified with installed `playwright 1.61.0` on Python `3.12.0`).
-  - Phase 3.1 intentionally does **not** download browser binaries automatically. Before enabling Phase 3.2 browser execution, run:
-    - `python -m playwright install chromium` (or `python -m playwright install chromium firefox webkit` for all supported engines)
-    - On Linux CI/Docker hosts, also install OS dependencies via `python -m playwright install-deps chromium`.
+  - Never passes sensitive `input_value`, cookies, or headers into worker IPC or logs.
+- **Dependency & Binary Installation**:
+  - `requirements.txt` specifies `playwright>=1.45.0` (verified with installed `playwright 1.61.0` on Python `3.12.0`).
+  - Browser binaries are never downloaded automatically during application startup. Install missing engines explicitly via:
+    - `python -m playwright install chromium` (or `python -m playwright install chromium firefox webkit`)
+    - On Linux CI/Docker hosts, also run `python -m playwright install-deps chromium`.
 
 ### 3. Registration in ExecutionManager & Celery Integration
 Register both engines in an `ExecutionManager([LocustExecutionEngine(), PlaywrightExecutionEngine()])` instance inside the worker runtime. Future Celery `execute_test_run_task()` will build an `ExecutionRequest` from `TestRun` + approved `WorkflowVersion`s, call `manager.execute(request)`, and persist `ExecutionResult` into `TestResult`, `PerformanceMetric`, `Evidence`, and `Defect` tables.

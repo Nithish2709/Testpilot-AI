@@ -1,14 +1,25 @@
-"""Playwright browser execution engine foundation (Phase 3.1).
+"""Playwright browser execution engine adapter with process-isolated runtime (Phase 3.2).
 
-Provides the ExecutionEngine adapter, strict browser configuration & workflow validation,
-origin-restricted navigation checks, dependency health checks without eager Playwright
-imports, and ExecutionManager registration. Actual browser launching/execution is
-deferred to Phase 3.2.
+The parent process validates browser configuration, workflow contracts, SSRF/origin
+safety, and dependency/binary availability without importing `playwright` directly.
+Execution launches `playwright_worker.py` in a dedicated OS child process via JSON IPC
+and tracks active processes per `test_run_id` for bounded timeouts and cancellation.
 """
 
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import importlib.metadata
 import importlib.util
-from typing import Any, Dict, List, Optional, Set, Union
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Set, Union
 from urllib.parse import urlparse
 import uuid
 from pydantic import BaseModel, Field, ValidationError
@@ -24,6 +35,9 @@ from app.execution.contracts import (
     EngineHealthStatus,
     EngineTaskSpec,
     EngineType,
+    ExecutionStatus,
+    MetricSample,
+    StepOutcome,
     WorkflowStepSpec,
 )
 from app.execution.exceptions import (
@@ -48,6 +62,8 @@ MAX_ACTION_TIMEOUT_MS = 60000
 DEFAULT_ACTION_TIMEOUT_MS = 10000
 MAX_BROWSER_CONTEXTS = 20
 MAX_WORKFLOW_STEPS = 100
+DEFAULT_WORKER_ENTRYPOINT = Path(__file__).resolve().with_name("playwright_worker.py")
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 _FORBIDDEN_STEP_PAYLOAD_KEYS: Set[str] = {
     "code",
@@ -84,18 +100,110 @@ class PlaywrightRunPlan(BaseModel):
     isolate_contexts_per_run: bool = True
     tasks_count: int = Field(ge=1)
     total_steps_count: int = Field(ge=1)
+    runtime_hold_seconds: float = Field(default=0.0, ge=0.0, le=60.0)
+
+
+@dataclass
+class _ActiveBrowserWorkerHandle:
+    test_run_id: uuid.UUID
+    process: subprocess.Popen
+    stop_flag_path: Path
+    cancel_requested: bool = False
+
+
+def _resolve_playwright_browsers_dir(pkg_dir: Path) -> Path:
+    env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_path == "0":
+        return pkg_dir / "driver" / "package" / ".local-browsers"
+    if env_path:
+        return Path(env_path)
+    if sys.platform.startswith("win"):
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(local_app) / "ms-playwright"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "ms-playwright"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(xdg_cache) / "ms-playwright"
+
+
+def _is_browser_dir_installed(browser_dir: Path) -> bool:
+    if not browser_dir.is_dir():
+        return False
+    if (browser_dir / "INSTALLATION_COMPLETE").is_file():
+        return True
+    try:
+        return any(browser_dir.iterdir())
+    except OSError:
+        return False
+
+
+def _inspect_browser_binaries_from_spec(spec: Any) -> Dict[str, bool]:
+    """Inspect Playwright browser binary presence without importing Playwright."""
+    availability: Dict[str, bool] = {b.value: False for b in ALLOWED_BROWSER_TYPES}
+    origin = getattr(spec, "origin", None)
+    if not origin:
+        return availability
+
+    pkg_dir = Path(origin).parent
+    browsers_json = pkg_dir / "driver" / "package" / "browsers.json"
+    if not browsers_json.is_file():
+        return availability
+
+    try:
+        manifest = json.loads(browsers_json.read_text(encoding="utf-8"))
+    except Exception:
+        return availability
+
+    revisions: Dict[str, str] = {}
+    for entry in manifest.get("browsers") or []:
+        name = str(entry.get("name") or "").strip().lower()
+        rev = str(entry.get("revision") or "").strip()
+        if name and rev:
+            revisions[name] = rev
+
+    browsers_dir = _resolve_playwright_browsers_dir(pkg_dir)
+    for btype in ALLOWED_BROWSER_TYPES:
+        name = btype.value
+        rev = revisions.get(name)
+        if rev and _is_browser_dir_installed(browsers_dir / f"{name}-{rev}"):
+            availability[name] = True
+        elif name == "chromium":
+            hs_rev = revisions.get("chromium-headless-shell") or revisions.get("chromium_headless_shell")
+            if hs_rev and _is_browser_dir_installed(browsers_dir / f"chromium_headless_shell-{hs_rev}"):
+                availability[name] = True
+
+    return availability
 
 
 class PlaywrightExecutionEngine(ExecutionEngine):
     """
-    ExecutionEngine foundation adapter for Playwright-based browser workflows.
+    ExecutionEngine adapter managing process-isolated Playwright browser runtimes.
 
-    Never imports `playwright` eagerly during module import or health checks, so the
-    rest of TestPilot AI starts cleanly even if Playwright is absent.
+    The parent process validates inputs and checks dependency/binary availability
+    without importing Playwright directly, delegating browser lifecycle execution to
+    `playwright_worker.py` in a separate OS process.
     """
 
-    def __init__(self, playwright_module_name: str = "playwright") -> None:
+    def __init__(
+        self,
+        playwright_module_name: str = "playwright",
+        default_browser_type: BrowserType = BrowserType.CHROMIUM,
+        worker_entrypoint: Optional[Path | str] = None,
+        grace_period_seconds: float = 5.0,
+        startup_timeout_seconds: float = 30.0,
+        poll_interval_seconds: float = 0.05,
+        browser_binary_checker: Optional[Callable[[Any], Dict[str, bool]]] = None,
+    ) -> None:
         self._playwright_module_name = playwright_module_name
+        self._default_browser_type = BrowserType(default_browser_type)
+        self._worker_entrypoint = Path(worker_entrypoint) if worker_entrypoint else DEFAULT_WORKER_ENTRYPOINT
+        self._grace_period_seconds = max(0.1, float(grace_period_seconds))
+        self._startup_timeout_seconds = max(0.2, float(startup_timeout_seconds))
+        self._poll_interval_seconds = max(0.01, float(poll_interval_seconds))
+        self._browser_binary_checker = browser_binary_checker or _inspect_browser_binaries_from_spec
+        self._lock = threading.Lock()
+        self._active_workers: Dict[uuid.UUID, _ActiveBrowserWorkerHandle] = {}
+        self._pre_cancelled_runs: Set[uuid.UUID] = set()
 
     @property
     def engine_type(self) -> EngineType:
@@ -105,35 +213,89 @@ class PlaywrightExecutionEngine(ExecutionEngine):
     def engine_name(self) -> str:
         return "Playwright Browser Execution Engine"
 
-    def _detect_playwright_version(self) -> Optional[str]:
+    def _detect_playwright_package(self) -> tuple[Optional[Any], Optional[str]]:
         spec = importlib.util.find_spec(self._playwright_module_name)
         if spec is None:
-            return None
+            return None, None
         try:
-            return importlib.metadata.version(self._playwright_module_name)
+            version = importlib.metadata.version(self._playwright_module_name)
         except importlib.metadata.PackageNotFoundError:
-            return "installed"
+            version = "installed"
+        return spec, version
 
-    def health_check(self) -> EngineHealthStatus:
-        """Check Playwright package availability without importing Playwright or launching browsers."""
-        version = self._detect_playwright_version()
-        if version is None:
+    def health_check(self, browser_type: Optional[Union[BrowserType, str]] = None) -> EngineHealthStatus:
+        """
+        Verify Playwright package AND selected browser binary availability without importing Playwright.
+        """
+        target_browser = (
+            browser_type.value
+            if isinstance(browser_type, BrowserType)
+            else str(browser_type).strip().lower()
+            if browser_type is not None
+            else self._default_browser_type.value
+        )
+
+        spec, version = self._detect_playwright_package()
+        if spec is None:
             return EngineHealthStatus(
                 engine_type=self.engine_type,
                 engine_name=self.engine_name,
                 available=False,
                 version=None,
-                details={"reason": f"Python package '{self._playwright_module_name}' is not installed."},
+                details={
+                    "status": "playwright_package_missing",
+                    "error_code": "PLAYWRIGHT_PACKAGE_MISSING",
+                    "selected_browser": target_browser,
+                    "reason": f"Python package '{self._playwright_module_name}' is not installed.",
+                    "install_hint": "Install Python package: pip install playwright",
+                },
             )
+
+        if not self._worker_entrypoint.is_file():
+            return EngineHealthStatus(
+                engine_type=self.engine_type,
+                engine_name=self.engine_name,
+                available=False,
+                version=version,
+                details={
+                    "status": "worker_entrypoint_missing",
+                    "error_code": "PLAYWRIGHT_WORKER_MISSING",
+                    "selected_browser": target_browser,
+                    "reason": "Playwright worker entrypoint is unavailable.",
+                },
+            )
+
+        availability = dict(self._browser_binary_checker(spec))
+        if not availability.get(target_browser, False):
+            return EngineHealthStatus(
+                engine_type=self.engine_type,
+                engine_name=self.engine_name,
+                available=False,
+                version=version,
+                details={
+                    "status": "browser_binary_missing",
+                    "error_code": "BROWSER_BINARY_MISSING",
+                    "selected_browser": target_browser,
+                    "browsers": availability,
+                    "reason": f"Selected Playwright browser binary '{target_browser}' is not installed.",
+                    "install_hint": f"Run: python -m playwright install {target_browser}",
+                },
+            )
+
         return EngineHealthStatus(
             engine_type=self.engine_type,
             engine_name=self.engine_name,
             available=True,
             version=version,
             details={
+                "status": "available",
                 "module": self._playwright_module_name,
+                "selected_browser": target_browser,
+                "browsers": availability,
                 "supported_browsers": sorted(b.value for b in ALLOWED_BROWSER_TYPES),
-                "execution_implemented": False,
+                "process_isolated": True,
+                "execution_implemented": True,
+                "workflow_execution_implemented": False,
             },
         )
 
@@ -232,7 +394,11 @@ class PlaywrightExecutionEngine(ExecutionEngine):
         try:
             return BrowserStepSpec.model_validate(candidate)
         except ValidationError as exc:
-            first_msg = exc.errors()[0].get("msg", "Invalid browser step definition.") if exc.errors() else "Invalid browser step definition."
+            first_msg = (
+                exc.errors()[0].get("msg", "Invalid browser step definition.")
+                if exc.errors()
+                else "Invalid browser step definition."
+            )
             raise InvalidExecutionConfigError(
                 f"Step {raw_step.step_order} ('{action.value}') in task '{task_id}' is invalid: {first_msg}",
                 engine_type=self.engine_type.value,
@@ -245,7 +411,11 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                 engine_type=self.engine_type.value,
             )
 
-        if not isinstance(task.virtual_users, int) or isinstance(task.virtual_users, bool) or not (1 <= task.virtual_users <= MAX_BROWSER_CONTEXTS):
+        if (
+            not isinstance(task.virtual_users, int)
+            or isinstance(task.virtual_users, bool)
+            or not (1 <= task.virtual_users <= MAX_BROWSER_CONTEXTS)
+        ):
             raise InvalidExecutionConfigError(
                 f"Task '{task.task_id}' virtual_users (browser contexts) must be between 1 and {MAX_BROWSER_CONTEXTS}.",
                 engine_type=self.engine_type.value,
@@ -281,9 +451,7 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                     engine_type=self.engine_type.value,
                 )
 
-            if step.action == BrowserAction.NAVIGATE:
-                self._validate_navigation_url(step, base_url)
-            elif step.url is not None:
+            if step.action == BrowserAction.NAVIGATE or step.url is not None:
                 self._validate_navigation_url(step, base_url)
 
             validated_steps.append(step)
@@ -307,13 +475,15 @@ class PlaywrightExecutionEngine(ExecutionEngine):
 
         snap = configuration_snapshot or {}
 
-        raw_browser_type = snap.get("browser_type", BrowserType.CHROMIUM.value)
+        raw_browser_type = snap.get("browser_type", self._default_browser_type.value)
         if not isinstance(raw_browser_type, (str, BrowserType)):
             raise InvalidExecutionConfigError(
                 "configuration_snapshot.browser_type must be a supported browser name ('chromium', 'firefox', 'webkit').",
                 engine_type=self.engine_type.value,
             )
-        normalized_browser = raw_browser_type.value if isinstance(raw_browser_type, BrowserType) else raw_browser_type.strip().lower()
+        normalized_browser = (
+            raw_browser_type.value if isinstance(raw_browser_type, BrowserType) else raw_browser_type.strip().lower()
+        )
         try:
             browser_type = BrowserType(normalized_browser)
         except ValueError as exc:
@@ -330,8 +500,10 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             )
 
         nav_timeout = snap.get("navigation_timeout_ms", DEFAULT_NAVIGATION_TIMEOUT_MS)
-        if not isinstance(nav_timeout, int) or isinstance(nav_timeout, bool) or not (
-            MIN_NAVIGATION_TIMEOUT_MS <= nav_timeout <= MAX_NAVIGATION_TIMEOUT_MS
+        if (
+            not isinstance(nav_timeout, int)
+            or isinstance(nav_timeout, bool)
+            or not (MIN_NAVIGATION_TIMEOUT_MS <= nav_timeout <= MAX_NAVIGATION_TIMEOUT_MS)
         ):
             raise InvalidExecutionConfigError(
                 f"configuration_snapshot.navigation_timeout_ms must be an integer between {MIN_NAVIGATION_TIMEOUT_MS} and {MAX_NAVIGATION_TIMEOUT_MS}.",
@@ -339,8 +511,10 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             )
 
         action_timeout = snap.get("action_timeout_ms", DEFAULT_ACTION_TIMEOUT_MS)
-        if not isinstance(action_timeout, int) or isinstance(action_timeout, bool) or not (
-            MIN_ACTION_TIMEOUT_MS <= action_timeout <= MAX_ACTION_TIMEOUT_MS
+        if (
+            not isinstance(action_timeout, int)
+            or isinstance(action_timeout, bool)
+            or not (MIN_ACTION_TIMEOUT_MS <= action_timeout <= MAX_ACTION_TIMEOUT_MS)
         ):
             raise InvalidExecutionConfigError(
                 f"configuration_snapshot.action_timeout_ms must be an integer between {MIN_ACTION_TIMEOUT_MS} and {MAX_ACTION_TIMEOUT_MS}.",
@@ -355,9 +529,24 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             )
 
         max_contexts = snap.get("max_browser_contexts", MAX_BROWSER_CONTEXTS)
-        if not isinstance(max_contexts, int) or isinstance(max_contexts, bool) or not (1 <= max_contexts <= MAX_BROWSER_CONTEXTS):
+        if (
+            not isinstance(max_contexts, int)
+            or isinstance(max_contexts, bool)
+            or not (1 <= max_contexts <= MAX_BROWSER_CONTEXTS)
+        ):
             raise InvalidExecutionConfigError(
                 f"configuration_snapshot.max_browser_contexts must be an integer between 1 and {MAX_BROWSER_CONTEXTS}.",
+                engine_type=self.engine_type.value,
+            )
+
+        runtime_hold_seconds = snap.get("runtime_hold_seconds", 0.0)
+        if (
+            not isinstance(runtime_hold_seconds, (int, float))
+            or isinstance(runtime_hold_seconds, bool)
+            or not (0.0 <= float(runtime_hold_seconds) <= 60.0)
+        ):
+            raise InvalidExecutionConfigError(
+                "configuration_snapshot.runtime_hold_seconds must be between 0 and 60.",
                 engine_type=self.engine_type.value,
             )
 
@@ -397,6 +586,7 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             isolate_contexts_per_run=True,
             tasks_count=len(tasks),
             total_steps_count=total_steps,
+            runtime_hold_seconds=float(runtime_hold_seconds),
         )
 
     def validate_configuration(
@@ -417,6 +607,137 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             total_steps_count=plan.total_steps_count,
         )
 
+    @staticmethod
+    def _signal_graceful_stop(handle: _ActiveBrowserWorkerHandle) -> None:
+        handle.cancel_requested = True
+        try:
+            handle.stop_flag_path.write_text("stop", encoding="utf-8")
+        except Exception:
+            pass
+        if os.name != "nt" and handle.process.poll() is None:
+            try:
+                handle.process.send_signal(signal.SIGTERM)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _force_terminate_process(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=0.5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    def _parse_worker_output(
+        self,
+        output_path: Path,
+        returncode: int,
+        worker_pid: int,
+        was_cancelled: bool,
+        forced_termination: bool,
+        fallback_started_at: datetime,
+        plan: PlaywrightRunPlan,
+    ) -> EngineExecutionResult:
+        if not output_path.is_file():
+            if was_cancelled:
+                completed_at = datetime.now(timezone.utc)
+                return EngineExecutionResult(
+                    engine_type=self.engine_type,
+                    status=ExecutionStatus.CANCELLED,
+                    started_at=fallback_started_at,
+                    completed_at=max(fallback_started_at, completed_at),
+                    error_message="Browser worker forcefully terminated after cancellation grace period."
+                    if forced_termination
+                    else None,
+                    metadata={
+                        "runtime_ready": False,
+                        "workflow_execution_implemented": False,
+                        "browser_type": plan.browser_type.value,
+                        "headless": plan.headless,
+                        "forced_termination": forced_termination,
+                        "returncode": returncode,
+                        "process_pid": worker_pid,
+                    },
+                )
+            raise EngineExecutionFailedError(
+                f"Playwright worker process terminated unexpectedly (exit code {returncode}) without producing results.",
+                engine_type=self.engine_type.value,
+                error_code="PLAYWRIGHT_WORKER_CRASHED",
+            )
+
+        try:
+            payload = json.loads(output_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise EngineExecutionFailedError(
+                f"Playwright worker emitted malformed JSON output: {type(exc).__name__}",
+                engine_type=self.engine_type.value,
+                error_code="PLAYWRIGHT_WORKER_INVALID_OUTPUT",
+            ) from exc
+
+        if not isinstance(payload, dict):
+            raise EngineExecutionFailedError(
+                "Playwright worker JSON output root must be an object.",
+                engine_type=self.engine_type.value,
+                error_code="PLAYWRIGHT_WORKER_INVALID_OUTPUT",
+            )
+
+        status_raw = payload.get("status", "failed")
+        if payload.get("success") is False and status_raw == "failed" and not was_cancelled:
+            err_code = str(payload.get("error_code") or "WORKER_RUNTIME_ERROR")
+            err_msg = str(payload.get("error_message") or "Playwright worker reported an execution failure.")
+            if err_code in {"PLAYWRIGHT_PACKAGE_MISSING", "BROWSER_BINARY_MISSING"}:
+                raise EngineUnavailableError(
+                    err_msg,
+                    engine_type=self.engine_type.value,
+                    error_code=err_code,
+                )
+            raise EngineExecutionFailedError(
+                err_msg,
+                engine_type=self.engine_type.value,
+                error_code=err_code,
+            )
+
+        try:
+            outcomes = [StepOutcome.model_validate(item) for item in payload.get("step_outcomes") or []]
+            metrics = [MetricSample.model_validate(item) for item in payload.get("metrics") or []]
+            started_at = datetime.fromisoformat(payload["started_at"]) if payload.get("started_at") else fallback_started_at
+            completed_at = (
+                datetime.fromisoformat(payload["completed_at"]) if payload.get("completed_at") else datetime.now(timezone.utc)
+            )
+            if completed_at < started_at:
+                completed_at = started_at
+            status_enum = ExecutionStatus.CANCELLED if was_cancelled else ExecutionStatus(status_raw)
+            metadata = dict(payload.get("metadata") or {})
+            metadata["forced_termination"] = forced_termination
+            metadata.setdefault("process_pid", worker_pid)
+            metadata.setdefault("browser_type", plan.browser_type.value)
+            metadata.setdefault("headless", plan.headless)
+            metadata.setdefault("workflow_execution_implemented", False)
+
+            return EngineExecutionResult(
+                engine_type=self.engine_type,
+                status=status_enum,
+                started_at=started_at,
+                completed_at=completed_at,
+                step_outcomes=outcomes,
+                metrics=metrics,
+                evidence=[],
+                error_message=payload.get("error_message"),
+                metadata=metadata,
+            )
+        except (ValueError, ValidationError) as exc:
+            raise EngineExecutionFailedError(
+                f"Failed to validate Playwright worker result contract: {type(exc).__name__}",
+                engine_type=self.engine_type.value,
+                error_code="PLAYWRIGHT_CONTRACT_VALIDATION_FAILED",
+            ) from exc
+
     def execute(
         self,
         test_run_id: uuid.UUID,
@@ -425,23 +746,192 @@ class PlaywrightExecutionEngine(ExecutionEngine):
         configuration_snapshot: Dict[str, Any],
     ) -> EngineExecutionResult:
         """
-        Validate dependencies and browser configuration, then signal unimplemented runtime.
-
-        Actual Playwright browser launching and execution will be implemented in Phase 3.2.
+        Launch a dedicated Playwright worker process, create isolated contexts/pages,
+        and cleanly tear down resources (workflow steps are not executed in Phase 3.2).
         """
-        health = self.health_check()
-        if not health.available:
+        spec, _ = self._detect_playwright_package()
+        if spec is None:
             raise EngineUnavailableError(
-                health.details.get("reason", "Playwright dependency is not available."),
+                f"Python package '{self._playwright_module_name}' is not installed.",
                 engine_type=self.engine_type.value,
+                error_code="PLAYWRIGHT_PACKAGE_MISSING",
             )
 
-        self.build_validated_plan(target_base_url, tasks, configuration_snapshot)
-        raise EngineExecutionFailedError(
-            "Playwright browser execution runtime is not implemented yet (Phase 3.1 foundation).",
-            engine_type=self.engine_type.value,
-            error_code="PLAYWRIGHT_EXECUTION_NOT_IMPLEMENTED",
-        )
+        plan = self.build_validated_plan(target_base_url, tasks, configuration_snapshot)
+
+        health = self.health_check(browser_type=plan.browser_type)
+        if not health.available:
+            raise EngineUnavailableError(
+                health.details.get("reason", "Playwright browser runtime is unavailable."),
+                engine_type=self.engine_type.value,
+                error_code=str(health.details.get("error_code") or "BROWSER_BINARY_MISSING"),
+            )
+
+        started_at = datetime.now(timezone.utc)
+
+        with self._lock:
+            if test_run_id in self._pre_cancelled_runs:
+                self._pre_cancelled_runs.discard(test_run_id)
+                now = datetime.now(timezone.utc)
+                return EngineExecutionResult(
+                    engine_type=self.engine_type,
+                    status=ExecutionStatus.CANCELLED,
+                    started_at=started_at,
+                    completed_at=max(started_at, now),
+                    error_message="Execution cancelled prior to browser worker startup.",
+                    metadata={"runtime_ready": False, "workflow_execution_implemented": False},
+                )
+
+        with tempfile.TemporaryDirectory(prefix=f"tp_pw_{test_run_id.hex[:8]}_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            input_path = tmp_path / "input.json"
+            output_path = tmp_path / "output.json"
+            stop_flag_path = tmp_path / "stop.flag"
+
+            # Never write workflow step input_value/cookies/secrets into worker IPC in Phase 3.2
+            ipc_payload = {
+                "test_run_id": str(test_run_id),
+                "browser_type": plan.browser_type.value,
+                "headless": plan.headless,
+                "navigation_timeout_ms": plan.navigation_timeout_ms,
+                "action_timeout_ms": plan.action_timeout_ms,
+                "max_browser_contexts": plan.max_browser_contexts,
+                "allocated_contexts": plan.allocated_contexts,
+                "isolate_contexts_per_run": plan.isolate_contexts_per_run,
+                "runtime_hold_seconds": plan.runtime_hold_seconds,
+            }
+            input_path.write_text(json.dumps(ipc_payload), encoding="utf-8")
+
+            child_env = os.environ.copy()
+            existing_pp = child_env.get("PYTHONPATH", "")
+            child_env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(REPO_ROOT)
+
+            cmd = [
+                sys.executable,
+                str(self._worker_entrypoint),
+                "--input",
+                str(input_path),
+                "--output",
+                str(output_path),
+                "--stop-flag",
+                str(stop_flag_path),
+            ]
+
+            logger.info(
+                "playwright_worker_spawning",
+                test_run_id=str(test_run_id),
+                browser_type=plan.browser_type.value,
+                headless=plan.headless,
+                allocated_contexts=plan.allocated_contexts,
+            )
+
+            proc = subprocess.Popen(
+                cmd,
+                env=child_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(REPO_ROOT),
+            )
+            handle = _ActiveBrowserWorkerHandle(
+                test_run_id=test_run_id,
+                process=proc,
+                stop_flag_path=stop_flag_path,
+            )
+
+            with self._lock:
+                self._active_workers[test_run_id] = handle
+
+            hard_deadline = time.monotonic() + self._startup_timeout_seconds + plan.runtime_hold_seconds
+            cancel_deadline: Optional[float] = None
+            timed_out = False
+            forced_termination = False
+
+            try:
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
+
+                    now_mono = time.monotonic()
+
+                    if handle.cancel_requested:
+                        if cancel_deadline is None:
+                            cancel_deadline = now_mono + self._grace_period_seconds
+                        elif now_mono >= cancel_deadline:
+                            logger.warning(
+                                "playwright_worker_force_kill_after_cancel_grace",
+                                test_run_id=str(test_run_id),
+                            )
+                            self._force_terminate_process(proc)
+                            forced_termination = True
+                            break
+
+                    elif now_mono >= hard_deadline:
+                        timed_out = True
+                        logger.error("playwright_worker_startup_timeout", test_run_id=str(test_run_id))
+                        self._signal_graceful_stop(handle)
+                        timeout_grace_end = time.monotonic() + min(self._grace_period_seconds, 1.0)
+                        while proc.poll() is None and time.monotonic() < timeout_grace_end:
+                            time.sleep(self._poll_interval_seconds)
+                        if proc.poll() is None:
+                            self._force_terminate_process(proc)
+                            forced_termination = True
+                        break
+
+                    time.sleep(self._poll_interval_seconds)
+
+                returncode = proc.poll() if proc.poll() is not None else -1
+            finally:
+                with self._lock:
+                    self._active_workers.pop(test_run_id, None)
+                    self._pre_cancelled_runs.discard(test_run_id)
+                if proc.poll() is None:
+                    self._force_terminate_process(proc)
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
+
+            if timed_out:
+                raise EngineExecutionFailedError(
+                    "Playwright worker exceeded maximum configured startup timeout.",
+                    engine_type=self.engine_type.value,
+                    error_code="PLAYWRIGHT_STARTUP_TIMEOUT",
+                )
+
+            result = self._parse_worker_output(
+                output_path=output_path,
+                returncode=returncode,
+                worker_pid=proc.pid,
+                was_cancelled=handle.cancel_requested,
+                forced_termination=forced_termination,
+                fallback_started_at=started_at,
+                plan=plan,
+            )
+
+            logger.info(
+                "playwright_worker_finished",
+                test_run_id=str(test_run_id),
+                status=result.status.value,
+                forced_termination=forced_termination,
+            )
+            return result
+
+    def active_run_ids(self) -> List[uuid.UUID]:
+        """Return currently active Playwright test_run_ids tracked by this engine."""
+        with self._lock:
+            return list(self._active_workers.keys())
+
+    def cancel(self, test_run_id: uuid.UUID) -> bool:
+        """Request graceful cancellation for an active Playwright worker (isolated by test_run_id)."""
+        with self._lock:
+            handle = self._active_workers.get(test_run_id)
+            if handle is None:
+                return False
+            self._signal_graceful_stop(handle)
+            return True
 
 
 def register_playwright_engine(
