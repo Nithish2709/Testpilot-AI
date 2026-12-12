@@ -184,7 +184,7 @@ Testpilot Ai/
   - Enforces per-provider circuit breaker (`CLOSED`, `OPEN`, `HALF_OPEN`) and tracks telemetry without logging prompt contents or API keys.
 - **Seven LangGraph Agents (`app/ai/agents.py` & `app/ai/langgraph_pipeline.py`):**
   - Implemented: `RequirementAnalyzerAgent`, `ApplicationExplorerAgent`, `PersonaGeneratorAgent`, `WorkflowGeneratorAgent`, `TestCoordinatorAgent`, `ResultAnalyzerAgent`, `ReportGeneratorAgent`.
-  - Connected via `build_planning_graph()` and `build_reporting_graph()`, validating structured outputs with Pydantic schemas and recording `provider` + `model_id` traces per node.
+ 
 
 ---
 
