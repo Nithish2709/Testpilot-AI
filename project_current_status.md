@@ -246,6 +246,9 @@ flowchart TB
     GW --> GQ["GroqAdapter"]
     GW --> SV["SarvamAdapter"]
     ORCH -.->|Stage 10 Pending| ENG["Locust API + Playwright Browser Engines"]
+
+
+    
 ```
 
 ### Key Documentation & Run Commands
@@ -255,12 +258,10 @@ flowchart TB
 - **UML Specification:** [TESTPILOT_AI_STAGE_4_UML_DESIGN.md](TESTPILOT_AI_STAGE_4_UML_DESIGN.md)
 
 ```bash
-# Apply database migrations
 alembic upgrade head
 
-# Start FastAPI backend (/docs for Swagger UI, /redoc for ReDoc)
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
-# Run full automated test suite
+
 pytest -v
 ```
