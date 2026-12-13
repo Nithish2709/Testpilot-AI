@@ -228,7 +228,6 @@ tests/test_security.py   (4 tests)   PASSED  [ 92% .. 100%]
 1. **Windows Sandbox `asyncio` Limitation:** Running `asyncio`-heavy tests (`test_ai_gateway.py`, `TestClient`) on Windows inside restricted network sandboxes stalls because Windows `ProactorEventLoop` uses internal loopback sockets; running normally outside the sandbox passes in ~4.4s.
 2. **Mocked vs. Live Test Coverage:** All 38 passing tests verify behavior using isolated SQLite `:memory:` (`StaticPool`), in-memory `CacheBackend` fallback, and `httpx.MockTransport` HTTP mocks. Live PostgreSQL API integration tests, live Redis rate-limit/Celery integration, and live AI provider inference have not been executed yet.
 3. **Legacy Root Scaffolding:** Older root utility scripts (`fix_models.py`, `test_compile.py`, `test_import.py`, `test_imports.py`, and `migrations/versions/2026_initial_schema.py`) remain in the root directory; `pytest.ini` isolates pytest discovery to `tests/` so root scripts are skipped during test runs.
-4. **Minor Framework Warnings:** Pytest reports 3 non-blocking deprecation/SQLAlchemy warnings (`starlette.testclient` `httpx` notice, Starlette `HTTP_422_UNPROCESSABLE_ENTITY` notice, and `SAWarning` on duplicate identity key test in `test_db_11`).
 
 ---
 
