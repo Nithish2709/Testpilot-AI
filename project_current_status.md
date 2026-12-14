@@ -1,8 +1,8 @@
 # TestPilot AI — Current Project Status Report
 
-**Last Updated:** 2026-12-02  
+**Last Updated:** 2026-12-14  
 **Project Type:** Autonomous Multi-Agent Application Testing & Reliability Platform  
-**Active Stage Progress:** Stages 1–7 Implemented/Documented, Stage 8 UI/UX Specs Drafted (`8.1`–`8.9`), Stage 9–10 Pending
+**Active Stage Progress:** Stages 1–7 Implemented/Documented, Stage 8 UI/UX Specs Drafted (`8.1`–`8.9`), Execution Engine Phases `1.1`–`3.3` Implemented & Verified (`Locust` + `Playwright` Process-Isolated Runners), Worker/Persistence Wiring (`3.4`+) & Stage 8–10 Frontend/Distributed Execution Pending
 
 ---
 
@@ -35,6 +35,19 @@
   - Configurable provider ordering (`AI_PROVIDER_ORDER`), model capability routing, exponential backoff + random jitter, `Retry-After` respect, per-provider circuit breaker (`CLOSED` -> `OPEN` -> `HALF_OPEN`), and safe admin telemetry (`/api/v1/admin/ai/health`).
 - **LangGraph & Celery Integration:** All 7 AI agents wired into LangGraph planning and reporting graphs (`StateGraph`) and async Celery task wrappers (`202 Accepted` + `/api/v1/jobs/{job_id}`).
 
+### D. Execution Engine Architecture, Locust & Playwright Runners (`app/execution/`, Phases 1.1–3.3)
+- **Foundational Execution Interface & Coordinator (Phase 1.1):**
+  - Unified `ExecutionEngine` ABC (`app/execution/base.py`), Pydantic v2 contracts (`ExecutionRequest`, `EngineTaskSpec`, `ExecutionResult`, `EngineExecutionResult`, `StepOutcome`, `MetricSample`, `EvidenceRef`, `ExecutionStatus`, `StepStatus`), typed exception hierarchy (`app/execution/exceptions.py`), and `ExecutionManager` multi-engine registry, validation, cancellation forwarding, and aggregation (`app/execution/manager.py`).
+- **Process-Isolated Locust API Load Engine (Phases 1.2, 2.1, 2.2, 2.3):**
+  - Parent adapter (`app/execution/locust_engine.py`) validates target SSRF/origin rules, request methods, workflow parameters, and virtual-user allocations without importing `locust` or applying `gevent` monkey-patching in FastAPI/Pytest.
+  - Child worker (`app/execution/locust_worker.py`) initializes `gevent.monkey.patch_all()` before importing Locust (`2.48.0`), builds declarative `SequentialTaskSet` + `HttpUser` classes using exact `fixed_count` per-workflow allocation (never `weight`-based guessing), evaluates pure-Python assertions (`app/execution/assertions.py`), reports real spawned counts (`workflow_allocations`, `actual_spawned_virtual_users`, `allocation_verified`), and communicates via atomic JSON IPC (`--input`, `--output`, `--stop-flag`).
+  - Supports ceiling vs. strict (`strict_allocation` / `locust_virtual_users`) policies, bounded execution timeouts, crash detection (`WORKER_CRASHED`), and per-`test_run_id` graceful then forced process cancellation.
+- **Process-Isolated Playwright Browser Engine (Phases 3.1, 3.2, 3.3):**
+  - Typed browser workflow contracts (`BrowserType`, `BrowserAction`, `LocatorStrategy`, `BrowserScreenshotConfig`, `BrowserStepSpec`) with strict `extra="forbid"` schemas blocking arbitrary JS/Python code injection and path traversal.
+  - Lazy health checks (`health_check()`) inspect `playwright` metadata (`1.61.0`) and `browsers.json` OS binary directories without importing `playwright` in the parent process (`PLAYWRIGHT_PACKAGE_MISSING`, `BROWSER_BINARY_MISSING`, `BROWSER_LAUNCH_FAILED`, `CONTEXT_CREATION_FAILED`).
+  - Child worker (`app/execution/playwright_worker.py`) launches one isolated headless browser (`chromium` verified locally; `firefox`/`webkit` supported when binaries installed), creates independent `BrowserContext` + `Page` instances (zero shared cookies, `localStorage`, or `sessionStorage`), and executes `navigate`, `click`, `fill`, `select`, `check`, `uncheck`, and `wait_for_element` across all 7 locator strategies (`css`, `xpath`, `text`, `role`, `label`, `placeholder`, `test_id`) in ascending `step_order`.
+  - Enforces SSRF & same-origin `navigate` validation before `page.goto()`, secret redaction, `stop_on_failure` (default) / `continue_on_failure` policies, step timestamps/durations (`StepOutcome`), per-`test_run_id` cancellation, and full context/page/browser teardown.
+
 ---
 
 ## 2. Current Backend and Frontend Implementation
@@ -49,7 +62,8 @@
 | **Repositories & Services** | `app/repositories/`, `app/services/` | Parameterized queries, whitelisted sorting/filtering/pagination, RBAC & ownership rules, immutable run snapshots. |
 | **REST API & Schemas** | `app/api/v1/`, `app/api/deps.py`, `app/schemas/` | 27 versioned endpoints across 6 router modules + Pydantic v2 validation contracts. |
 | **AI Gateway & LangGraph** | `app/ai/gateway/`, `app/ai/agents.py`, `app/ai/langgraph_pipeline.py` | OpenRouter, Groq, and Sarvam AI adapters; circuit breaker & fallback router; all 7 agents & LangGraph `StateGraph` pipelines. |
-| **Background Workers** | `app/workers/` | Celery app (`celery_app.py`), non-blocking `JobStore` dispatcher (`dispatcher.py`), async tasks (`tasks.py`). |
+| **Execution Engines (`Locust` + `Playwright`)** | `app/execution/` | Unified `ExecutionEngine`/`ExecutionManager`, Pydantic contracts, Locust process-isolated runner with exact `fixed_count` allocation, and Playwright process-isolated browser runner (`navigate`, `click`, `fill`, `select`, `check`, `uncheck`, `wait_for_element`). |
+| **Background Workers** | `app/workers/` | Celery app (`celery_app.py`), non-blocking `JobStore` dispatcher (`dispatcher.py`), async tasks (`tasks.py`; `execute_test_run_task` pending integration with `ExecutionManager`). |
 
 ### Frontend — Design Specifications & Static HTML Trackers Only
 - **Implemented:** Design plan (`DESIGN_PLAN.md`), interactive milestone/stage tracker HTML files (`index.html`, `stage1.html`, `testpilot-redesigned.html`), and full Stage 8 UI/UX markdown specifications (`TESTPILOT_AI_STAGE_8_1` through `8_9`).
@@ -111,6 +125,17 @@ Testpilot Ai/
 │   │   ├── base.py                            # SQLAlchemy DeclarativeBase
 │   │   ├── config.py                          # Database URL helpers
 │   │   └── session.py                         # Engine pooling & session factory
+│   ├── execution/
+│   │   ├── __init__.py                        # Public engine, manager, and browser/API contract exports
+│   │   ├── assertions.py                      # Pure-Python HTTP response/latency assertion evaluator
+│   │   ├── base.py                            # Abstract ExecutionEngine interface
+│   │   ├── contracts.py                       # Pydantic v2 ExecutionRequest, BrowserStepSpec, StepOutcome, Result models
+│   │   ├── exceptions.py                      # ExecutionError taxonomy (Unknown, Unavailable, InvalidConfig, Failed, Cancelled)
+│   │   ├── locust_engine.py                   # Parent LocustExecutionEngine adapter & process/allocation manager
+│   │   ├── locust_worker.py                   # Child Locust worker (gevent patch first, fixed_count HttpUser runner)
+│   │   ├── manager.py                         # Central ExecutionManager registry, pre-flight check & result aggregator
+│   │   ├── playwright_engine.py               # Parent PlaywrightExecutionEngine adapter & binary/process manager
+│   │   └── playwright_worker.py               # Child Playwright browser worker (isolated contexts + 7 browser actions)
 │   ├── models/                                # 20 SQLAlchemy 2.x ORM models + __init__.py
 │   ├── repositories/
 │   │   ├── __init__.py
@@ -129,13 +154,24 @@ Testpilot Ai/
 ├── detailed_workflows/                        # Architectural workflow Mermaid PNG exports
 ├── tests/
 │   ├── conftest.py                            # Isolated SQLite :memory: (StaticPool) & FastAPI TestClient fixtures
+│   ├── locust_test_harness.py                 # Offline in-memory HTTP transport harness for isolated Locust worker tests
+│   ├── playwright_test_harness.py             # Offline Playwright route harness serving local HTML DOM for Chromium tests
 │   ├── test_database.py                       # 16 database integrity, snapshot & constraint tests
 │   ├── test_api.py                            # 6 REST API, pagination, idempotency & OpenAPI tests
 │   ├── test_ai_gateway.py                     # 12 multi-provider AI gateway, circuit breaker & LangGraph tests
+│   ├── test_execution_foundation.py           # 8 ExecutionEngine interface, contracts & ExecutionManager coordination tests
+│   ├── test_locust_engine.py                  # 7 Locust adapter identification, health, SSRF & config validation tests
+│   ├── test_locust_runner.py                  # 6 process-isolated Locust HTTP execution, stats & cancellation tests
+│   ├── test_locust_process_isolation.py       # 8 Locust child PID isolation, timeout, crash & concurrent cancel tests
+│   ├── test_locust_workflow_allocation.py     # 8 exact fixed_count workflow allocation, policy & SequentialTaskSet tests
+│   ├── test_playwright_engine.py              # 12 Playwright contracts, lazy import, SSRF, locator & validation tests
+│   ├── test_playwright_runtime.py             # 12 real Chromium launch, cookie/storage isolation, crash & timeout tests
+│   ├── test_playwright_actions.py             # 6 live headless Chromium workflow action, locator, failure policy & cancel tests
 │   └── test_security.py                       # 4 JWT, RBAC, SSRF, payload limit & rate-limit tests
 ├── .env.example                               # Safe placeholder environment template
 ├── .gitignore                                 # Ignores .env, secrets/, reports/, cache, test logs
 ├── alembic.ini
+├── EXECUTION_ENGINE_ARCHITECTURE.md           # Execution Engine, Locust allocation & Playwright architecture specs
 ├── pytest.ini                                 # Restricts pytest discovery to tests/
 ├── requirements.txt
 ├── README.md
@@ -204,14 +240,22 @@ platform win32 -- Python 3.12.0, pytest-8.4.2, pluggy-1.6.0
 rootdir: C:\Users\knith\Downloads\All_projects\Testpilot Ai
 configfile: pytest.ini
 testpaths: tests
-collected 38 items
+collected 105 items
 
-tests/test_ai_gateway.py (12 tests)  PASSED  [  2% .. 31%]
-tests/test_api.py        (6 tests)   PASSED  [ 34% .. 47%]
-tests/test_database.py   (16 tests)  PASSED  [ 50% .. 89%]
-tests/test_security.py   (4 tests)   PASSED  [ 92% .. 100%]
+tests/test_ai_gateway.py                (12 tests)  PASSED  [  0% .. 11%]
+tests/test_api.py                       ( 6 tests)  PASSED  [ 12% .. 17%]
+tests/test_database.py                  (16 tests)  PASSED  [ 18% .. 32%]
+tests/test_execution_foundation.py      ( 8 tests)  PASSED  [ 33% .. 40%]
+tests/test_locust_engine.py             ( 7 tests)  PASSED  [ 40% .. 46%]
+tests/test_locust_process_isolation.py  ( 8 tests)  PASSED  [ 47% .. 54%]
+tests/test_locust_runner.py             ( 6 tests)  PASSED  [ 55% .. 60%]
+tests/test_locust_workflow_allocation.py ( 8 tests) PASSED  [ 61% .. 67%]
+tests/test_playwright_actions.py        ( 6 tests)  PASSED  [ 68% .. 73%]
+tests/test_playwright_engine.py         (12 tests)  PASSED  [ 74% .. 84%]
+tests/test_playwright_runtime.py        (12 tests)  PASSED  [ 85% .. 95%]
+tests/test_security.py                  ( 4 tests)  PASSED  [ 96% .. 100%]
 
-======================= 38 passed, 3 warnings in 4.42s ========================
+================= 105 passed, 3 warnings in 120.08s (0:02:00) =================
 ```
 
 ---
@@ -219,15 +263,16 @@ tests/test_security.py   (4 tests)   PASSED  [ 92% .. 100%]
 ## 7. Pending Features and Known Problems
 
 ### Pending Features
-1. **React Frontend Application (Stage 8 Implementation / Stage 10):** Build the React SPA implementing auth flows, application/project workspaces, requirement analysis monitor, workflow review/approval queue, live run telemetry charts, and evidence/report viewers.
-2. **Deterministic Simulation & Browser Testing Engines (Stage 10):** Implement actual **Locust** virtual-user execution, **Playwright** selected browser workflow execution, invariant verification engine, failure classification, and HTML/PDF report file rendering inside `execute_test_run_task` and `generate_report_task`.
-3. **Live Runtime Services & Observability:** Configure real provider API keys (`OPENROUTER_API_KEY`, `GROQ_API_KEY`, `SARVAM_API_KEY`), production `JWT_SECRET_KEY`, live Redis + Celery worker daemon (`CELERY_TASK_ALWAYS_EAGER=false`), and Prometheus `/metrics` + Grafana dashboards.
-4. **Stage 9 System Design:** Distributed load generation architecture, encrypted target-credential vault, and containerized production deployment specs.
+1. **Playwright Assertions, Evidence & Result Persistence (Phase 3.4+):** Implement remaining `BrowserAction`s (`assert_visible`, `assert_text`, `screenshot`), DOM snapshots, failure evidence storage (`EvidenceRef`), and defect correlation.
+2. **Celery Execution Wiring & Database Persistence Integration:** Wire `app/workers/tasks.py::execute_test_run_task()` (which currently still transitions `TestRun` from `running` to `completed` without running engines) to build `ExecutionRequest` from persisted `TestRun`/`WorkflowVersion` snapshots, execute `ExecutionManager`, and persist `TestResult`, `PerformanceMetric`, `Evidence`, and `Defect` rows + HTML/PDF report rendering.
+3. **React Frontend Application (Stage 8 Implementation / Stage 10):** Build the React SPA implementing auth flows, application/project workspaces, requirement analysis monitor, workflow review/approval queue, live run telemetry charts, and evidence/report viewers.
+4. **Live Runtime Services & Distributed Scale (Stage 9/10):** Configure real provider API keys (`OPENROUTER_API_KEY`, `GROQ_API_KEY`, `SARVAM_API_KEY`), production `JWT_SECRET_KEY`, live Redis + Celery worker daemon (`CELERY_TASK_ALWAYS_EAGER=false`), distributed Locust master/worker execution, Prometheus `/metrics` + Grafana dashboards, and optional `firefox`/`webkit` Playwright binary installations.
 
 ### Known Problems & Technical Debt
-1. **Windows Sandbox `asyncio` Limitation:** Running `asyncio`-heavy tests (`test_ai_gateway.py`, `TestClient`) on Windows inside restricted network sandboxes stalls because Windows `ProactorEventLoop` uses internal loopback sockets; running normally outside the sandbox passes in ~4.4s.
-2. **Mocked vs. Live Test Coverage:** All 38 passing tests verify behavior using isolated SQLite `:memory:` (`StaticPool`), in-memory `CacheBackend` fallback, and `httpx.MockTransport` HTTP mocks. Live PostgreSQL API integration tests, live Redis rate-limit/Celery integration, and live AI provider inference have not been executed yet.
-3. **Legacy Root Scaffolding:** Older root utility scripts (`fix_models.py`, `test_compile.py`, `test_import.py`, `test_imports.py`, and `migrations/versions/2026_initial_schema.py`) remain in the root directory; `pytest.ini` isolates pytest discovery to `tests/` so root scripts are skipped during test runs.
+1. **Windows Sandbox `asyncio` & Playwright Driver Limitation:** Running `asyncio`-heavy tests (`test_ai_gateway.py`, `TestClient`) or spawning Playwright's Node driver/Chromium on Windows inside restricted network/process sandboxes stalls due to `ProactorEventLoop` loopback sockets and named-pipe restrictions; running outside the sandbox passes cleanly (`105 passed in 120.08s`).
+2. **Offline Harnesses & Local Browser Binary Scope:** All 105 tests execute offline without public network traffic using SQLite `:memory:` (`StaticPool`), in-memory `CacheBackend` fallback, `httpx.MockTransport`, Locust's `locust_test_harness.py` (verified up to 50 concurrent VUs, not live 500-VU network load), and Playwright's `playwright_test_harness.py` on locally installed `chromium 1.61.0` (`firefox` and `webkit` binaries are not installed locally and report `BROWSER_BINARY_MISSING`). Live PostgreSQL API integration and live AI provider inference have not been run end-to-end yet.
+3. **SSRF DNS Lookup Latency in Tests:** `validate_target_url(..., resolve_dns=True)` performs real OS DNS lookups on target hostnames (`authorized-app.example.com`) prior to worker spawn and navigation, adding ~2–3s when DNS caches miss.
+4. **Legacy Root Scaffolding:** Older root utility scripts (`fix_models.py`, `test_compile.py`, `test_import.py`, `test_imports.py`, and `migrations/versions/2026_initial_schema.py`) remain in the root directory; `pytest.ini` isolates pytest discovery to `tests/` so root scripts are skipped during test runs.
 
 ---
 
@@ -244,14 +289,14 @@ flowchart TB
     GW --> OR["OpenRouterAdapter"]
     GW --> GQ["GroqAdapter"]
     GW --> SV["SarvamAdapter"]
-    ORCH -.->|Stage 10 Pending| ENG["Locust API + Playwright Browser Engines"]
-
-
-    
+    ORCH -.->|execute_test_run_task Wiring Pending| MGR["ExecutionManager (app/execution/manager.py)<br/>Phase 1.1 Implemented"]
+    MGR --> LOC["LocustExecutionEngine -> locust_worker.py<br/>Phases 1.2–2.3 Implemented"]
+    MGR --> PW["PlaywrightExecutionEngine -> playwright_worker.py<br/>Phases 3.1–3.3 Implemented (3.4 Assertions/Evidence Pending)"]
 ```
 
 ### Key Documentation & Run Commands
 - **Setup & Usage Guide:** [README.md](README.md)
+- **Execution Engine Architecture:** [EXECUTION_ENGINE_ARCHITECTURE.md](EXECUTION_ENGINE_ARCHITECTURE.md)
 - **Stage 7 API & Gateway Spec:** [TESTPILOT_AI_STAGE_7_API_AND_GATEWAY.md](TESTPILOT_AI_STAGE_7_API_AND_GATEWAY.md)
 - **Database Schema Spec:** [TESTPILOT_AI_STAGE_5_POSTGRESQL_SCHEMA.md](TESTPILOT_AI_STAGE_5_POSTGRESQL_SCHEMA.md)
 - **UML Specification:** [TESTPILOT_AI_STAGE_4_UML_DESIGN.md](TESTPILOT_AI_STAGE_4_UML_DESIGN.md)
