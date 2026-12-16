@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from enum import Enum
 import re
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 import uuid
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from app.core.security import validate_target_url
@@ -69,6 +69,7 @@ class BrowserAction(str, Enum):
     ASSERT_VISIBLE = "assert_visible"
     ASSERT_TEXT = "assert_text"
     SCREENSHOT = "screenshot"
+    DOM_SNAPSHOT = "dom_snapshot"
 
 
 class LocatorStrategy(str, Enum):
@@ -103,8 +104,24 @@ class BrowserScreenshotConfig(BaseModel):
 
     enabled: bool = True
     full_page: bool = False
+    image_format: Literal["png", "jpeg"] = "png"
+    quality: Optional[int] = Field(default=None, ge=1, le=100)
+    mask_selectors: List[str] = Field(default_factory=list, max_length=25)
     name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     capture_on_failure: bool = True
+
+    @field_validator("mask_selectors")
+    @classmethod
+    def validate_mask_selectors(cls, values: List[str]) -> List[str]:
+        cleaned_list: List[str] = []
+        for item in values:
+            sel = item.strip()
+            if not sel:
+                raise ValueError("Screenshot mask selector cannot be blank.")
+            if _UNSAFE_BROWSER_CODE_PATTERN.search(sel):
+                raise ValueError("Screenshot mask selector contains unsafe syntax.")
+            cleaned_list.append(sel)
+        return cleaned_list
 
     @field_validator("name")
     @classmethod
@@ -117,6 +134,40 @@ class BrowserScreenshotConfig(BaseModel):
         if any(sep in cleaned for sep in ("/", "\\", "..")) or "\x00" in cleaned:
             raise ValueError("Screenshot name cannot contain path separators or traversal sequences.")
         return cleaned
+
+    @model_validator(mode="after")
+    def validate_quality_for_format(self) -> "BrowserScreenshotConfig":
+        if self.quality is not None and self.image_format != "jpeg":
+            raise ValueError("Screenshot 'quality' is only supported when image_format is 'jpeg'.")
+        return self
+
+
+class DomSnapshotConfig(BaseModel):
+    """Configuration for sanitized accessibility-oriented DOM snapshot capture."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_depth: Optional[int] = Field(default=None, ge=1, le=64)
+    sensitive_selectors: List[str] = Field(default_factory=list, max_length=25)
+    sensitive_patterns: List[str] = Field(default_factory=list, max_length=25)
+
+    @field_validator("sensitive_selectors")
+    @classmethod
+    def validate_sensitive_selectors(cls, values: List[str]) -> List[str]:
+        cleaned: List[str] = []
+        for item in values:
+            sel = item.strip()
+            if not sel:
+                raise ValueError("Sensitive selector cannot be blank.")
+            if _UNSAFE_BROWSER_CODE_PATTERN.search(sel):
+                raise ValueError("Sensitive selector contains unsafe syntax.")
+            cleaned.append(sel)
+        return cleaned
+
+    @field_validator("sensitive_patterns")
+    @classmethod
+    def validate_sensitive_patterns(cls, values: List[str]) -> List[str]:
+        return [v for v in values if isinstance(v, str) and v != ""]
 
 
 class BrowserStepSpec(BaseModel):
@@ -135,6 +186,7 @@ class BrowserStepSpec(BaseModel):
     match_mode: Optional[TextMatchMode] = None
     timeout_ms: Optional[int] = Field(default=None, gt=0, le=300000)
     screenshot: Optional[BrowserScreenshotConfig] = None
+    dom_snapshot: Optional[DomSnapshotConfig] = None
 
     @model_validator(mode="after")
     def validate_action_parameters_and_safety(self) -> "BrowserStepSpec":
@@ -181,9 +233,9 @@ class BrowserStepSpec(BaseModel):
                 raise ValueError(
                     f"Browser action '{self.action.value}' requires both locator_strategy and locator_value."
                 )
-        elif self.action == BrowserAction.SCREENSHOT:
+        elif self.action in {BrowserAction.SCREENSHOT, BrowserAction.DOM_SNAPSHOT}:
             if self.locator_strategy is not None or self.locator_value is not None:
-                raise ValueError("Locator fields are not supported for browser action 'screenshot'.")
+                raise ValueError(f"Locator fields are not supported for browser action '{self.action.value}'.")
 
         if self.action in {BrowserAction.FILL, BrowserAction.SELECT}:
             if self.input_value is None or self.input_value == "":
@@ -208,6 +260,11 @@ class BrowserStepSpec(BaseModel):
                 raise ValueError(
                     f"Field 'match_mode' is only supported for 'assert_text' actions, not '{self.action.value}'."
                 )
+
+        if self.action != BrowserAction.DOM_SNAPSHOT and self.dom_snapshot is not None:
+            raise ValueError(
+                f"Field 'dom_snapshot' is only supported for 'dom_snapshot' actions, not '{self.action.value}'."
+            )
 
         return self
 
@@ -287,11 +344,23 @@ class ExecutionRequest(BaseModel):
 class EvidenceRef(BaseModel):
     """Metadata pointer for captured execution artifacts (stored outside PostgreSQL)."""
 
+    evidence_id: str = Field(default_factory=lambda: str(uuid.uuid4()), min_length=1, max_length=100)
     evidence_type: EvidenceType
-    storage_path: str = Field(min_length=1)
+    storage_path: str = Field(min_length=1, max_length=512)
     content_type: Optional[str] = Field(default=None, max_length=120)
+    step_id: Optional[str] = Field(default=None, max_length=100)
     step_name: Optional[str] = Field(default=None, max_length=150)
+    file_size_bytes: Optional[int] = Field(default=None, ge=0)
+    captured_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     metadata: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("storage_path")
+    @classmethod
+    def validate_safe_relative_storage_path(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or "\x00" in cleaned or ".." in cleaned.split("/") or ".." in cleaned.split("\\"):
+            raise ValueError("Evidence storage_path must not contain traversal or NUL sequences.")
+        return cleaned
 
 
 class StepOutcome(BaseModel):
