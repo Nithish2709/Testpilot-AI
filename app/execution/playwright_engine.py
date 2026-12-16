@@ -35,10 +35,18 @@ from app.execution.contracts import (
     EngineHealthStatus,
     EngineTaskSpec,
     EngineType,
+    EvidenceRef,
     ExecutionStatus,
     MetricSample,
     StepOutcome,
     WorkflowStepSpec,
+)
+from app.execution.evidence_store import (
+    DEFAULT_EVIDENCE_ROOT_DIR,
+    DEFAULT_MAX_DOM_SNAPSHOT_BYTES,
+    DEFAULT_MAX_SCREENSHOT_BYTES,
+    EvidenceStorageError,
+    LocalEvidenceStore,
 )
 from app.execution.exceptions import (
     EngineExecutionFailedError,
@@ -106,6 +114,8 @@ class PlaywrightRunPlan(BaseModel):
     total_steps_count: int = Field(ge=1)
     step_budget_seconds: float = Field(default=0.0, ge=0.0)
     runtime_hold_seconds: float = Field(default=0.0, ge=0.0, le=60.0)
+    max_screenshot_bytes: int = Field(default=DEFAULT_MAX_SCREENSHOT_BYTES, ge=1)
+    max_dom_snapshot_bytes: int = Field(default=DEFAULT_MAX_DOM_SNAPSHOT_BYTES, ge=1)
 
 
 @dataclass
@@ -198,6 +208,9 @@ class PlaywrightExecutionEngine(ExecutionEngine):
         startup_timeout_seconds: float = 30.0,
         poll_interval_seconds: float = 0.05,
         browser_binary_checker: Optional[Callable[[Any], Dict[str, bool]]] = None,
+        evidence_root_dir: Optional[Path | str] = None,
+        max_screenshot_bytes: int = DEFAULT_MAX_SCREENSHOT_BYTES,
+        max_dom_snapshot_bytes: int = DEFAULT_MAX_DOM_SNAPSHOT_BYTES,
     ) -> None:
         self._playwright_module_name = playwright_module_name
         self._default_browser_type = BrowserType(default_browser_type)
@@ -206,6 +219,11 @@ class PlaywrightExecutionEngine(ExecutionEngine):
         self._startup_timeout_seconds = max(0.2, float(startup_timeout_seconds))
         self._poll_interval_seconds = max(0.01, float(poll_interval_seconds))
         self._browser_binary_checker = browser_binary_checker or _inspect_browser_binaries_from_spec
+        self._evidence_root_dir = (
+            Path(evidence_root_dir).resolve() if evidence_root_dir is not None else DEFAULT_EVIDENCE_ROOT_DIR.resolve()
+        )
+        self._max_screenshot_bytes = max(1, int(max_screenshot_bytes))
+        self._max_dom_snapshot_bytes = max(1, int(max_dom_snapshot_bytes))
         self._lock = threading.Lock()
         self._active_workers: Dict[uuid.UUID, _ActiveBrowserWorkerHandle] = {}
         self._pre_cancelled_runs: Set[uuid.UUID] = set()
@@ -396,6 +414,7 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             "match_mode": payload.get("match_mode"),
             "timeout_ms": raw_step.timeout_ms,
             "screenshot": payload.get("screenshot"),
+            "dom_snapshot": payload.get("dom_snapshot"),
         }
 
         try:
@@ -572,6 +591,22 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                 engine_type=self.engine_type.value,
             )
 
+        raw_ss_limit = snap.get("max_screenshot_bytes", self._max_screenshot_bytes)
+        if not isinstance(raw_ss_limit, int) or isinstance(raw_ss_limit, bool) or raw_ss_limit < 1:
+            raise InvalidExecutionConfigError(
+                "configuration_snapshot.max_screenshot_bytes must be a positive integer.",
+                engine_type=self.engine_type.value,
+            )
+        max_screenshot_bytes = min(int(raw_ss_limit), self._max_screenshot_bytes)
+
+        raw_dom_limit = snap.get("max_dom_snapshot_bytes", self._max_dom_snapshot_bytes)
+        if not isinstance(raw_dom_limit, int) or isinstance(raw_dom_limit, bool) or raw_dom_limit < 1:
+            raise InvalidExecutionConfigError(
+                "configuration_snapshot.max_dom_snapshot_bytes must be a positive integer.",
+                engine_type=self.engine_type.value,
+            )
+        max_dom_snapshot_bytes = min(int(raw_dom_limit), self._max_dom_snapshot_bytes)
+
         total_steps = 0
         total_step_budget_ms = 0
         serialized_tasks: List[Dict[str, Any]] = []
@@ -628,6 +663,8 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             total_steps_count=total_steps,
             step_budget_seconds=round(total_step_budget_ms / 1000.0, 3),
             runtime_hold_seconds=float(runtime_hold_seconds),
+            max_screenshot_bytes=max_screenshot_bytes,
+            max_dom_snapshot_bytes=max_dom_snapshot_bytes,
         )
         return plan, serialized_tasks
 
@@ -758,6 +795,18 @@ class PlaywrightExecutionEngine(ExecutionEngine):
         try:
             outcomes = [StepOutcome.model_validate(item) for item in payload.get("step_outcomes") or []]
             metrics = [MetricSample.model_validate(item) for item in payload.get("metrics") or []]
+            evidence_refs = [EvidenceRef.model_validate(item) for item in payload.get("evidence") or []]
+            store = LocalEvidenceStore(root_dir=self._evidence_root_dir)
+            for ev in evidence_refs:
+                verified_bytes = store.verify_artifact(ev.storage_path)
+                if ev.file_size_bytes is not None and verified_bytes != ev.file_size_bytes:
+                    raise EvidenceStorageError(
+                        f"Evidence artifact size mismatch ({verified_bytes} != {ev.file_size_bytes})."
+                    )
+            for outcome in outcomes:
+                for ev in outcome.evidence:
+                    store.verify_artifact(ev.storage_path)
+
             started_at = datetime.fromisoformat(payload["started_at"]) if payload.get("started_at") else fallback_started_at
             completed_at = (
                 datetime.fromisoformat(payload["completed_at"]) if payload.get("completed_at") else datetime.now(timezone.utc)
@@ -773,6 +822,7 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             metadata.setdefault("allocated_contexts", plan.allocated_contexts)
             metadata.setdefault("failure_policy", plan.failure_policy)
             metadata.setdefault("workflow_execution_implemented", True)
+            metadata.setdefault("evidence_capture_implemented", True)
             metadata.setdefault("worker_status", status_enum.value)
 
             return EngineExecutionResult(
@@ -782,10 +832,16 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                 completed_at=completed_at,
                 step_outcomes=outcomes,
                 metrics=metrics,
-                evidence=[],
+                evidence=evidence_refs,
                 error_message=payload.get("error_message"),
                 metadata=metadata,
             )
+        except EvidenceStorageError as exc:
+            raise EngineExecutionFailedError(
+                f"Evidence artifact verification failed: {exc}",
+                engine_type=self.engine_type.value,
+                error_code="EVIDENCE_VERIFICATION_FAILED",
+            ) from exc
         except (ValueError, ValidationError) as exc:
             raise EngineExecutionFailedError(
                 f"Failed to validate Playwright worker result contract: {type(exc).__name__}",
@@ -856,6 +912,9 @@ class PlaywrightExecutionEngine(ExecutionEngine):
                 "failure_policy": plan.failure_policy,
                 "execute_workflow_steps": plan.execute_workflow_steps,
                 "runtime_hold_seconds": plan.runtime_hold_seconds,
+                "evidence_root_dir": str(self._evidence_root_dir),
+                "max_screenshot_bytes": plan.max_screenshot_bytes,
+                "max_dom_snapshot_bytes": plan.max_dom_snapshot_bytes,
                 "tasks": serialized_tasks,
             }
             input_path.write_text(json.dumps(ipc_payload), encoding="utf-8")

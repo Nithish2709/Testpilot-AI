@@ -28,6 +28,12 @@ if _REPO_ROOT not in sys.path:
 
 from app.core.exceptions import SSRFBlockedError  # noqa: E402
 from app.core.security import validate_target_url  # noqa: E402
+from app.execution.evidence_store import (  # noqa: E402
+    DEFAULT_EVIDENCE_ROOT_DIR,
+    DEFAULT_MAX_DOM_SNAPSHOT_BYTES,
+    DEFAULT_MAX_SCREENSHOT_BYTES,
+    LocalEvidenceStore,
+)
 
 SUPPORTED_RUNTIME_ACTIONS: Set[str] = {
     "navigate",
@@ -39,10 +45,22 @@ SUPPORTED_RUNTIME_ACTIONS: Set[str] = {
     "wait_for_element",
     "assert_visible",
     "assert_text",
+    "screenshot",
+    "dom_snapshot",
 }
 ALLOWED_FAILURE_POLICIES: Set[str] = {"stop_on_failure", "continue_on_failure"}
 _ROLE_NAME_RE = re.compile(r"^([a-zA-Z0-9_-]+)\s*\[\s*name\s*=\s*(['\"])(.*?)\2\s*\]$")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_SENSITIVE_A11Y_LINE_RE = re.compile(
+    r'(-\s+(?:textbox|searchbox)\s+"[^"]*(?:password|passwd|passcode|pin|secret|token|api[\s_-]?key|auth|bearer|credential|cookie|ssn|cvv)[^"]*"\s*:\s*)(.+)$',
+    re.IGNORECASE | re.MULTILINE,
+)
+_BEARER_TOKEN_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}")
+_SENSITIVE_KV_RE = re.compile(
+    r"\b((?:password|passwd|secret|token|api[_-]?key|authorization|cookie|session[_-]?id|private[_-]?key|access[_-]?key|client[_-]?secret)\s*[:=]\s*)([^\s,\"']+)",
+    re.IGNORECASE,
+)
 
 
 class _UnsupportedRuntimeActionError(RuntimeError):
@@ -146,14 +164,262 @@ def _resolve_locator(page: Any, strategy: str, value: str) -> Any:
     raise ValueError(f"Unsupported locator strategy '{strategy}'.")
 
 
+def _collect_sensitive_values_from_page(
+    page: Any,
+    sensitive_selectors: List[str],
+    extra_secrets: Optional[List[str]] = None,
+) -> List[str]:
+    """Safely collect values from password inputs & sensitive selectors via Playwright Locator API (no JS eval)."""
+    collected: Set[str] = set()
+    if extra_secrets:
+        for item in extra_secrets:
+            if isinstance(item, str) and len(item) >= 2:
+                collected.add(item)
+
+    selectors = ["input[type='password']", *sensitive_selectors]
+    for sel in selectors:
+        try:
+            loc = page.locator(sel)
+            count = min(int(loc.count()), 20)
+        except Exception:
+            continue
+        for i in range(count):
+            el = loc.nth(i)
+            val = None
+            try:
+                val = el.input_value(timeout=200)
+            except Exception:
+                try:
+                    val = el.inner_text(timeout=200)
+                except Exception:
+                    val = None
+            if isinstance(val, str) and len(val.strip()) >= 2:
+                collected.add(val.strip())
+
+    # Longest strings first so substring tokens don't leave fragments behind
+    return sorted(collected, key=len, reverse=True)
+
+
+def _redact_snapshot_text(raw_text: str, secret_values: List[str]) -> Tuple[str, int]:
+    """Redact sensitive values, tokens, passwords, and configured patterns before writing DOM evidence."""
+    redacted = raw_text
+    count = 0
+
+    for secret in secret_values:
+        if secret and secret in redacted:
+            occurrences = redacted.count(secret)
+            redacted = redacted.replace(secret, "[REDACTED]")
+            count += occurrences
+
+    redacted, n_a11y = _SENSITIVE_A11Y_LINE_RE.subn(r'\1"[REDACTED]"', redacted)
+    count += n_a11y
+
+    redacted, n_jwt = _JWT_RE.subn("[REDACTED_JWT]", redacted)
+    count += n_jwt
+
+    redacted, n_bearer = _BEARER_TOKEN_RE.subn(r"\1 [REDACTED]", redacted)
+    count += n_bearer
+
+    redacted, n_kv = _SENSITIVE_KV_RE.subn(r"\1[REDACTED]", redacted)
+    count += n_kv
+
+    return redacted, count
+
+
+def _capture_screenshot_evidence(
+    *,
+    page: Any,
+    evidence_store: LocalEvidenceStore,
+    test_run_id: str,
+    task_id: str,
+    step: Dict[str, Any],
+    test_name: str,
+    step_timeout_ms: float,
+    max_screenshot_bytes: int,
+) -> Optional[Dict[str, Any]]:
+    """Capture viewport/full-page screenshot with password & selector masking, save atomically, and return EvidenceRef."""
+    if page.is_closed():
+        raise RuntimeError("Cannot capture screenshot on a closed browser page.")
+
+    cfg = step.get("screenshot") or {}
+    if cfg.get("enabled") is False:
+        return None
+
+    full_page = bool(cfg.get("full_page", False))
+    image_format = str(cfg.get("image_format") or "png").strip().lower()
+    if image_format not in {"png", "jpeg"}:
+        raise ValueError(f"Unsupported screenshot format '{image_format}'.")
+
+    mask_selectors = ["input[type='password']", *(cfg.get("mask_selectors") or [])]
+    mask_locators = [page.locator(sel) for sel in mask_selectors]
+
+    shot_kwargs: Dict[str, Any] = {
+        "type": image_format,
+        "full_page": full_page,
+        "timeout": step_timeout_ms,
+        "mask": mask_locators,
+    }
+    if image_format == "jpeg" and cfg.get("quality") is not None:
+        shot_kwargs["quality"] = int(cfg["quality"])
+
+    raw_bytes = page.screenshot(**shot_kwargs)
+    step_id = str(step.get("step_id") or "")
+    step_order = int(step.get("step_order", 1))
+    stored = evidence_store.save_artifact(
+        test_run_id=test_run_id,
+        artifact_kind="screenshot",
+        step_order=step_order,
+        content=raw_bytes,
+        extension=image_format,
+        content_type=f"image/{image_format}",
+        max_bytes=max_screenshot_bytes,
+    )
+
+    ev_meta: Dict[str, Any] = {
+        "test_run_id": test_run_id,
+        "task_id": task_id,
+        "step_id": step_id,
+        "step_order": step_order,
+        "filename": stored.filename,
+        "full_page": full_page,
+        "image_format": image_format,
+        "masked_password_inputs": True,
+        "mask_selectors_count": len(cfg.get("mask_selectors") or []),
+        "backend": stored.backend,
+    }
+    if cfg.get("name"):
+        ev_meta["label"] = str(cfg["name"])
+
+    return {
+        "evidence_id": stored.evidence_id,
+        "evidence_type": "screenshot",
+        "storage_path": stored.storage_path,
+        "content_type": stored.content_type,
+        "step_id": step_id,
+        "step_name": test_name,
+        "file_size_bytes": stored.file_size_bytes,
+        "captured_at": stored.captured_at.isoformat(),
+        "metadata": ev_meta,
+    }
+
+
+def _capture_dom_snapshot_evidence(
+    *,
+    page: Any,
+    evidence_store: LocalEvidenceStore,
+    test_run_id: str,
+    task_id: str,
+    step: Dict[str, Any],
+    test_name: str,
+    step_timeout_ms: float,
+    max_dom_snapshot_bytes: int,
+    task_secrets: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Capture sanitized accessibility-oriented DOM snapshot (no arbitrary JS) and return EvidenceRef."""
+    if page.is_closed():
+        raise RuntimeError("Cannot capture DOM snapshot on a closed browser page.")
+
+    current_url = str(getattr(page, "url", "") or "")
+    if not current_url or current_url == "about:blank":
+        raise ValueError("Cannot capture DOM snapshot on an unnavigated blank page.")
+
+    cfg = step.get("dom_snapshot") or {}
+    max_depth = cfg.get("max_depth")
+    sensitive_selectors = list(cfg.get("sensitive_selectors") or [])
+    extra_patterns = list(task_secrets or []) + list(cfg.get("sensitive_patterns") or [])
+
+    snap_kwargs: Dict[str, Any] = {"timeout": step_timeout_ms}
+    if max_depth is not None:
+        snap_kwargs["depth"] = int(max_depth)
+
+    raw_tree = page.locator(":root").aria_snapshot(**snap_kwargs) or ""
+    try:
+        body_loc = page.locator("body")
+        body_tree = (body_loc.aria_snapshot(timeout=min(step_timeout_ms, 1000.0)) or "") if body_loc.count() > 0 else ""
+    except Exception:
+        body_tree = raw_tree
+
+    secret_values = _collect_sensitive_values_from_page(
+        page, sensitive_selectors=sensitive_selectors, extra_secrets=extra_patterns
+    )
+    sanitized_tree, redacted_count = _redact_snapshot_text(raw_tree, secret_values)
+
+    parsed_url = urlparse(current_url)
+    try:
+        raw_title = page.title() or ""
+    except Exception:
+        raw_title = ""
+    sanitized_title, title_redactions = _redact_snapshot_text(raw_title, secret_values)
+    redacted_count += title_redactions
+
+    is_empty = len(sanitized_tree.strip()) == 0 or len(body_tree.strip()) == 0
+    snapshot_doc = {
+        "schema": "testpilot.dom_snapshot.v1",
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "test_run_id": test_run_id,
+        "task_id": task_id,
+        "step_id": str(step.get("step_id") or ""),
+        "step_order": int(step.get("step_order", 1)),
+        "origin": f"{parsed_url.scheme}://{parsed_url.netloc}" if parsed_url.netloc else "",
+        "url_path": parsed_url.path or "/",
+        "page_title": sanitized_title,
+        "empty": is_empty,
+        "redacted_fields_count": redacted_count,
+        "accessibility_tree": sanitized_tree,
+    }
+    encoded = json.dumps(snapshot_doc, ensure_ascii=False, indent=2).encode("utf-8")
+
+    step_id = str(step.get("step_id") or "")
+    step_order = int(step.get("step_order", 1))
+    stored = evidence_store.save_artifact(
+        test_run_id=test_run_id,
+        artifact_kind="dom_snapshot",
+        step_order=step_order,
+        content=encoded,
+        extension="json",
+        content_type="application/json",
+        max_bytes=max_dom_snapshot_bytes,
+    )
+
+    return {
+        "evidence_id": stored.evidence_id,
+        "evidence_type": "dom_snapshot",
+        "storage_path": stored.storage_path,
+        "content_type": stored.content_type,
+        "step_id": step_id,
+        "step_name": test_name,
+        "file_size_bytes": stored.file_size_bytes,
+        "captured_at": stored.captured_at.isoformat(),
+        "metadata": {
+            "test_run_id": test_run_id,
+            "task_id": task_id,
+            "step_id": step_id,
+            "step_order": step_order,
+            "filename": stored.filename,
+            "snapshot_schema": "testpilot.dom_snapshot.v1",
+            "redacted_fields_count": redacted_count,
+            "empty": snapshot_doc["empty"],
+            "backend": stored.backend,
+        },
+    }
+
+
 def _execute_browser_step(
     page: Any,
     step: Dict[str, Any],
     target_base_url: str,
     nav_timeout_ms: int,
     action_timeout_ms: int,
-) -> Optional[Any]:
-    """Execute a single Phase 3.3/3.4 declarative browser step against a Playwright Page."""
+    *,
+    evidence_store: Optional[LocalEvidenceStore] = None,
+    test_run_id: str = "",
+    task_id: str = "",
+    test_name: str = "",
+    max_screenshot_bytes: int = DEFAULT_MAX_SCREENSHOT_BYTES,
+    max_dom_snapshot_bytes: int = DEFAULT_MAX_DOM_SNAPSHOT_BYTES,
+    task_secrets: Optional[List[str]] = None,
+) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
+    """Execute a single Phase 3.3–3.5 declarative browser step and optional evidence capture."""
     action = str(step.get("action") or "").strip().lower()
     if action not in SUPPORTED_RUNTIME_ACTIONS:
         raise _UnsupportedRuntimeActionError(
@@ -171,7 +437,38 @@ def _execute_browser_step(
         landed_url = getattr(page, "url", None)
         if isinstance(landed_url, str) and landed_url and landed_url != "about:blank":
             _validate_and_resolve_navigation_url(landed_url, target_base_url)
-        return None
+        return None, None
+
+    if action == "screenshot":
+        if evidence_store is None:
+            raise RuntimeError("EvidenceStore is required for screenshot capture.")
+        ev_ref = _capture_screenshot_evidence(
+            page=page,
+            evidence_store=evidence_store,
+            test_run_id=test_run_id,
+            task_id=task_id,
+            step=step,
+            test_name=test_name,
+            step_timeout_ms=step_timeout_ms,
+            max_screenshot_bytes=max_screenshot_bytes,
+        )
+        return None, ev_ref
+
+    if action == "dom_snapshot":
+        if evidence_store is None:
+            raise RuntimeError("EvidenceStore is required for dom_snapshot capture.")
+        ev_ref = _capture_dom_snapshot_evidence(
+            page=page,
+            evidence_store=evidence_store,
+            test_run_id=test_run_id,
+            task_id=task_id,
+            step=step,
+            test_name=test_name,
+            step_timeout_ms=step_timeout_ms,
+            max_dom_snapshot_bytes=max_dom_snapshot_bytes,
+            task_secrets=task_secrets,
+        )
+        return None, ev_ref
 
     strategy = str(step.get("locator_strategy") or "")
     locator_value = str(step.get("locator_value") or "")
@@ -205,7 +502,7 @@ def _execute_browser_step(
                 f"Visibility assertion failed: element ({strategy}={locator_value}) "
                 f"was not visible within {int(step_timeout_ms)}ms."
             ) from exc
-        return "visible"
+        return "visible", None
     elif action == "assert_text":
         expected_text = step.get("expected_value")
         if expected_text is None or not str(expected_text).strip():
@@ -226,8 +523,8 @@ def _execute_browser_step(
                 f"Text assertion failed (match_mode={match_mode}, expected={str(expected_text)!r}) "
                 f"on locator ({strategy}={locator_value}) within {int(step_timeout_ms)}ms."
             ) from exc
-        return str(expected_text)
-    return None
+        return str(expected_text), None
+    return None, None
 
 
 def _expand_context_assignments(
@@ -261,6 +558,7 @@ def run_worker_from_files(
 
     try:
         plan_data = json.loads(input_path.read_text(encoding="utf-8"))
+        test_run_id = str(plan_data.get("test_run_id") or "")
         browser_type = str(plan_data.get("browser_type") or "chromium").strip().lower()
         if browser_type not in {"chromium", "firefox", "webkit"}:
             raise ValueError(f"Unsupported browser_type '{browser_type}'.")
@@ -275,6 +573,11 @@ def run_worker_from_files(
             raise ValueError(f"Unsupported failure_policy '{failure_policy}'.")
         runtime_hold_seconds = max(0.0, float(plan_data.get("runtime_hold_seconds", 0.0)))
         execute_workflow_steps = bool(plan_data.get("execute_workflow_steps", True))
+        evidence_root_raw = plan_data.get("evidence_root_dir")
+        evidence_root_dir = Path(evidence_root_raw) if evidence_root_raw else DEFAULT_EVIDENCE_ROOT_DIR
+        max_screenshot_bytes = max(1, int(plan_data.get("max_screenshot_bytes", DEFAULT_MAX_SCREENSHOT_BYTES)))
+        max_dom_snapshot_bytes = max(1, int(plan_data.get("max_dom_snapshot_bytes", DEFAULT_MAX_DOM_SNAPSHOT_BYTES)))
+        evidence_store = LocalEvidenceStore(root_dir=evidence_root_dir)
         tasks_data = list(plan_data.get("tasks") or [])
         if allocated_contexts < 1 or allocated_contexts > max_contexts:
             raise ValueError(f"allocated_contexts ({allocated_contexts}) out of bounds (1..{max_contexts}).")
@@ -369,6 +672,7 @@ def run_worker_from_files(
     contexts: List[Any] = []
     pages: List[Any] = []
     step_outcomes: List[Dict[str, Any]] = []
+    run_evidence: List[Dict[str, Any]] = []
 
     contexts_closed = 0
     pages_closed = 0
@@ -486,19 +790,32 @@ def run_worker_from_files(
                     step_err: Optional[str] = None
                     step_status = "passed"
                     expected_outcome_val: Optional[Any] = None
+                    step_evidence: List[Dict[str, Any]] = []
                     if action_label == "assert_visible":
                         expected_outcome_val = "visible"
                     elif action_label == "assert_text":
                         expected_outcome_val = step.get("expected_value")
 
                     try:
-                        _execute_browser_step(
+                        returned_expected, ev_ref = _execute_browser_step(
                             page=page,
                             step=step,
                             target_base_url=target_base_url,
                             nav_timeout_ms=nav_timeout_ms,
                             action_timeout_ms=action_timeout_ms,
+                            evidence_store=evidence_store,
+                            test_run_id=test_run_id,
+                            task_id=task_id,
+                            test_name=test_name,
+                            max_screenshot_bytes=max_screenshot_bytes,
+                            max_dom_snapshot_bytes=max_dom_snapshot_bytes,
+                            task_secrets=task_secrets,
                         )
+                        if returned_expected is not None:
+                            expected_outcome_val = returned_expected
+                        if ev_ref is not None:
+                            step_evidence.append(ev_ref)
+                            run_evidence.append(ev_ref)
                     except _BrowserAssertionError as exc:
                         step_status = "failed"
                         step_err = str(exc)
@@ -525,6 +842,7 @@ def run_worker_from_files(
                             "error_message": step_err,
                             "expected_value": expected_outcome_val,
                             "actual_value": None,
+                            "evidence": step_evidence,
                             "started_at": step_started_at.isoformat(),
                             "completed_at": step_completed_at.isoformat(),
                             "executed_at": step_completed_at.isoformat(),
@@ -678,6 +996,12 @@ def run_worker_from_files(
             "unit": "ms",
             "labels": {"browser_type": browser_type},
         },
+        {
+            "metric_name": "browser_evidence_count",
+            "metric_value": float(len(run_evidence)),
+            "unit": "count",
+            "labels": {"browser_type": browser_type},
+        },
     ]
 
     _write_json_atomic(
@@ -689,11 +1013,13 @@ def run_worker_from_files(
             "completed_at": completed_at.isoformat(),
             "step_outcomes": step_outcomes,
             "metrics": metrics,
+            "evidence": run_evidence,
             "error_code": None,
             "error_message": result_err_msg,
             "metadata": {
                 "runtime_ready": not was_cancelled,
                 "workflow_execution_implemented": True,
+                "evidence_capture_implemented": True,
                 "playwright_version": playwright_version,
                 "browser_type": browser_type,
                 "headless": headless,
@@ -712,6 +1038,7 @@ def run_worker_from_files(
                 "successful_steps": successful_steps,
                 "failed_steps": failed_steps,
                 "skipped_steps": skipped_steps,
+                "evidence_count": len(run_evidence),
                 "runtime_duration_ms": duration_ms,
                 "execution_duration_ms": duration_ms,
                 "worker_status": final_status,

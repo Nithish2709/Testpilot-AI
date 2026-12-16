@@ -26,6 +26,9 @@ OFFLINE_APP_HTML = """<!doctype html>
       <label for="email-input">Work Email</label>
       <input id="email-input" name="email" type="text" placeholder="Enter your email" />
 
+      <label for="password-input">Password</label>
+      <input id="password-input" name="password" type="password" value="pw_field_secret_888" />
+
       <label for="role-select">Account Role</label>
       <select id="role-select" name="role">
         <option value="viewer">Viewer</option>
@@ -77,6 +80,8 @@ def _install_offline_routes(context, _ctx_idx: int) -> None:
         if req_url.endswith("/slow"):
             time.sleep(0.4)
             route.fulfill(status=200, content_type="text/html", body=SLOW_PAGE_HTML)
+        elif req_url.endswith("/empty"):
+            route.fulfill(status=200, content_type="text/html", body="<!doctype html><html><body></body></html>")
         else:
             route.fulfill(status=200, content_type="text/html", body=OFFLINE_APP_HTML)
             if signal_file:
