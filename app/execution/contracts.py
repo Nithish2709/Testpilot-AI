@@ -83,6 +83,13 @@ class LocatorStrategy(str, Enum):
     TEST_ID = "test_id"
 
 
+class TextMatchMode(str, Enum):
+    """Explicit text matching mode for browser assert_text assertions."""
+
+    EXACT = "exact"
+    PARTIAL = "partial"
+
+
 _UNSAFE_BROWSER_CODE_PATTERN = re.compile(
     r"(?:^|\b)(?:javascript:|vbscript:|data:text/html|<script\b|eval\s*\(|exec\s*\(|Function\s*\(|__import__\s*\()",
     re.IGNORECASE,
@@ -125,6 +132,7 @@ class BrowserStepSpec(BaseModel):
     locator_value: Optional[str] = Field(default=None, max_length=1024)
     input_value: Optional[str] = Field(default=None, max_length=4096)
     expected_value: Optional[str] = Field(default=None, max_length=2048)
+    match_mode: Optional[TextMatchMode] = None
     timeout_ms: Optional[int] = Field(default=None, gt=0, le=300000)
     screenshot: Optional[BrowserScreenshotConfig] = None
 
@@ -162,20 +170,44 @@ class BrowserStepSpec(BaseModel):
             if cleaned_url.startswith("//"):
                 raise ValueError("Protocol-relative navigation URLs ('//...') are not permitted.")
             self.url = cleaned_url
+            if self.locator_strategy is not None or self.locator_value is not None:
+                raise ValueError("Locator fields are not supported for browser action 'navigate'.")
+        else:
+            if self.url is not None:
+                raise ValueError(f"Field 'url' is only supported for 'navigate' actions, not '{self.action.value}'.")
 
-        elif self.action in locator_required_actions:
+        if self.action in locator_required_actions:
             if self.locator_strategy is None or not self.locator_value or not self.locator_value.strip():
                 raise ValueError(
                     f"Browser action '{self.action.value}' requires both locator_strategy and locator_value."
                 )
+        elif self.action == BrowserAction.SCREENSHOT:
+            if self.locator_strategy is not None or self.locator_value is not None:
+                raise ValueError("Locator fields are not supported for browser action 'screenshot'.")
 
         if self.action in {BrowserAction.FILL, BrowserAction.SELECT}:
             if self.input_value is None or self.input_value == "":
                 raise ValueError(f"Browser action '{self.action.value}' requires a non-empty 'input_value'.")
+        elif self.input_value is not None:
+            raise ValueError(
+                f"Field 'input_value' is only supported for 'fill' and 'select' actions, not '{self.action.value}'."
+            )
 
         if self.action == BrowserAction.ASSERT_TEXT:
             if self.expected_value is None or not self.expected_value.strip():
                 raise ValueError("Browser action 'assert_text' requires a non-empty 'expected_value'.")
+            if self.match_mode is None:
+                # Resolve default matching mode explicitly in configuration
+                self.match_mode = TextMatchMode.EXACT
+        else:
+            if self.expected_value is not None:
+                raise ValueError(
+                    f"Field 'expected_value' is only supported for 'assert_text' actions, not '{self.action.value}'."
+                )
+            if self.match_mode is not None:
+                raise ValueError(
+                    f"Field 'match_mode' is only supported for 'assert_text' actions, not '{self.action.value}'."
+                )
 
         return self
 

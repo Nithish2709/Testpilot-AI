@@ -43,6 +43,8 @@ OFFLINE_APP_HTML = """<!doctype html>
     </form>
 
     <div id="status-banner" data-testid="status-banner" style="display:none;">Preferences Saved</div>
+    <div id="hidden-secret-panel" data-testid="hidden-secret-panel" style="display:none;">tok_live_SuperSensitive999</div>
+    <div id="sensitive-box" data-testid="sensitive-box">Account Key: tok_live_SuperSensitive999</div>
     <p class="hint-text">Interactive Offline Mode</p>
   </main>
 

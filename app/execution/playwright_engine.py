@@ -393,6 +393,7 @@ class PlaywrightExecutionEngine(ExecutionEngine):
             "locator_value": payload.get("locator_value"),
             "input_value": payload.get("input_value"),
             "expected_value": payload.get("expected_value"),
+            "match_mode": payload.get("match_mode"),
             "timeout_ms": raw_step.timeout_ms,
             "screenshot": payload.get("screenshot"),
         }

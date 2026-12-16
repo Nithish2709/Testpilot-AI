@@ -37,13 +37,20 @@ SUPPORTED_RUNTIME_ACTIONS: Set[str] = {
     "check",
     "uncheck",
     "wait_for_element",
+    "assert_visible",
+    "assert_text",
 }
 ALLOWED_FAILURE_POLICIES: Set[str] = {"stop_on_failure", "continue_on_failure"}
 _ROLE_NAME_RE = re.compile(r"^([a-zA-Z0-9_-]+)\s*\[\s*name\s*=\s*(['\"])(.*?)\2\s*\]$")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 class _UnsupportedRuntimeActionError(RuntimeError):
-    """Raised when a step uses a browser action not implemented in Phase 3.3."""
+    """Raised when a step uses a browser action not yet implemented."""
+
+
+class _BrowserAssertionError(Exception):
+    """Raised on failed assert_visible / assert_text checks with sanitized details."""
 
 
 def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
@@ -52,12 +59,22 @@ def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
-def _sanitize_error_message(exc: BaseException, secret_text: Optional[str] = None) -> str:
-    """Return a concise exception summary without filesystem path or sensitive input leakage."""
+def _sanitize_error_message(
+    exc: BaseException,
+    secret_texts: Optional[List[str]] = None,
+) -> str:
+    """Return a concise exception summary without filesystem paths, HTML, or secret input leakage."""
     raw = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
     cleaned = raw.split("Executable doesn't exist")[0].strip() if "Executable doesn't exist" in raw else raw
-    if secret_text and len(secret_text) > 0:
-        cleaned = cleaned.replace(secret_text, "[REDACTED]")
+    for marker in ("Actual value:", "Actual string:", "Received:", "<!doctype", "<html"):
+        idx = cleaned.lower().find(marker.lower())
+        if idx != -1:
+            cleaned = cleaned[:idx].strip()
+    cleaned = _HTML_TAG_RE.sub("", cleaned).strip()
+    if secret_texts:
+        for secret in secret_texts:
+            if secret:
+                cleaned = cleaned.replace(secret, "[REDACTED]")
     if not cleaned:
         cleaned = type(exc).__name__
     return f"{type(exc).__name__}: {cleaned[:300]}"
@@ -67,6 +84,12 @@ def _default_playwright_context_manager():
     from playwright.sync_api import sync_playwright
 
     return sync_playwright()
+
+
+def _get_playwright_expect():
+    from playwright.sync_api import expect
+
+    return expect
 
 
 def _validate_and_resolve_navigation_url(raw_url: str, target_base_url: str) -> str:
@@ -129,12 +152,12 @@ def _execute_browser_step(
     target_base_url: str,
     nav_timeout_ms: int,
     action_timeout_ms: int,
-) -> None:
-    """Execute a single Phase 3.3 declarative browser step against a Playwright Page."""
+) -> Optional[Any]:
+    """Execute a single Phase 3.3/3.4 declarative browser step against a Playwright Page."""
     action = str(step.get("action") or "").strip().lower()
     if action not in SUPPORTED_RUNTIME_ACTIONS:
         raise _UnsupportedRuntimeActionError(
-            f"Browser action '{action}' is not implemented in Phase 3.3."
+            f"Browser action '{action}' is not implemented in this runtime phase."
         )
 
     step_timeout_ms = float(
@@ -144,7 +167,11 @@ def _execute_browser_step(
     if action == "navigate":
         resolved_url = _validate_and_resolve_navigation_url(str(step.get("url") or ""), target_base_url)
         page.goto(resolved_url, timeout=step_timeout_ms, wait_until="domcontentloaded")
-        return
+        # Post-navigation defense-in-depth check: block workflow continuation if redirect left authorized origin
+        landed_url = getattr(page, "url", None)
+        if isinstance(landed_url, str) and landed_url and landed_url != "about:blank":
+            _validate_and_resolve_navigation_url(landed_url, target_base_url)
+        return None
 
     strategy = str(step.get("locator_strategy") or "")
     locator_value = str(step.get("locator_value") or "")
@@ -169,6 +196,38 @@ def _execute_browser_step(
         locator.uncheck(timeout=step_timeout_ms)
     elif action == "wait_for_element":
         locator.wait_for(state="visible", timeout=step_timeout_ms)
+    elif action == "assert_visible":
+        expect_fn = _get_playwright_expect()
+        try:
+            expect_fn(locator).to_be_visible(timeout=step_timeout_ms)
+        except AssertionError as exc:
+            raise _BrowserAssertionError(
+                f"Visibility assertion failed: element ({strategy}={locator_value}) "
+                f"was not visible within {int(step_timeout_ms)}ms."
+            ) from exc
+        return "visible"
+    elif action == "assert_text":
+        expected_text = step.get("expected_value")
+        if expected_text is None or not str(expected_text).strip():
+            raise ValueError("Action 'assert_text' requires non-empty 'expected_value'.")
+        match_mode = str(step.get("match_mode") or "").strip().lower()
+        if match_mode not in {"exact", "partial"}:
+            raise ValueError(
+                f"Action 'assert_text' requires explicit match_mode 'exact' or 'partial', got {match_mode!r}."
+            )
+        expect_fn = _get_playwright_expect()
+        try:
+            if match_mode == "exact":
+                expect_fn(locator).to_have_text(str(expected_text), timeout=step_timeout_ms)
+            else:
+                expect_fn(locator).to_contain_text(str(expected_text), timeout=step_timeout_ms)
+        except AssertionError as exc:
+            raise _BrowserAssertionError(
+                f"Text assertion failed (match_mode={match_mode}, expected={str(expected_text)!r}) "
+                f"on locator ({strategy}={locator_value}) within {int(step_timeout_ms)}ms."
+            ) from exc
+        return str(expected_text)
+    return None
 
 
 def _expand_context_assignments(
@@ -377,6 +436,7 @@ def run_worker_from_files(
                 persona_name = str(task.get("persona_name") or task_id[:8] or f"ctx-{ctx_idx}")
                 page = pages[ctx_idx]
                 halted_by_failure = False
+                task_secrets = [str(s["input_value"]) for s in sorted_steps if s.get("input_value")]
 
                 for step in sorted_steps:
                     step_id = str(step.get("step_id") or f"{task_id}-step-{step.get('step_order')}")
@@ -425,7 +485,12 @@ def run_worker_from_files(
                     step_mono = time.monotonic()
                     step_err: Optional[str] = None
                     step_status = "passed"
-                    secret_input = step.get("input_value")
+                    expected_outcome_val: Optional[Any] = None
+                    if action_label == "assert_visible":
+                        expected_outcome_val = "visible"
+                    elif action_label == "assert_text":
+                        expected_outcome_val = step.get("expected_value")
+
                     try:
                         _execute_browser_step(
                             page=page,
@@ -434,14 +499,15 @@ def run_worker_from_files(
                             nav_timeout_ms=nav_timeout_ms,
                             action_timeout_ms=action_timeout_ms,
                         )
+                    except _BrowserAssertionError as exc:
+                        step_status = "failed"
+                        step_err = str(exc)
                     except SSRFBlockedError as exc:
                         step_status = "failed"
                         step_err = f"SSRFBlockedError: {exc.message}"
                     except Exception as exc:
                         step_status = "failed"
-                        step_err = _sanitize_error_message(
-                            exc, secret_text=str(secret_input) if secret_input is not None else None
-                        )
+                        step_err = _sanitize_error_message(exc, secret_texts=task_secrets)
 
                     step_completed_at = datetime.now(timezone.utc)
                     if step_completed_at < step_started_at:
@@ -457,6 +523,8 @@ def run_worker_from_files(
                             "status": step_status,
                             "latency_ms": step_latency_ms,
                             "error_message": step_err,
+                            "expected_value": expected_outcome_val,
+                            "actual_value": None,
                             "started_at": step_started_at.isoformat(),
                             "completed_at": step_completed_at.isoformat(),
                             "executed_at": step_completed_at.isoformat(),

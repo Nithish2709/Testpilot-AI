@@ -19,6 +19,7 @@ from app.execution.contracts import (
     MetricSample,
     StepOutcome,
     StepStatus,
+    TextMatchMode,
     WorkflowStepSpec,
 )
 from app.execution.exceptions import (
@@ -49,6 +50,7 @@ __all__ = [
     "BrowserType",
     "BrowserAction",
     "LocatorStrategy",
+    "TextMatchMode",
     "BrowserScreenshotConfig",
     "BrowserStepSpec",
     "EngineType",
