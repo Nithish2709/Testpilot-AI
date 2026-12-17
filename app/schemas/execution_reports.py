@@ -161,3 +161,20 @@ class ReportOut(BaseModel):
     report_type: str
     storage_path: str
     generated_at: datetime
+
+
+class EvidenceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    evidence_id: uuid.UUID
+    test_run_id: uuid.UUID
+    result_id: Optional[uuid.UUID] = None
+    defect_id: Optional[uuid.UUID] = None
+    evidence_type: str
+    storage_path: str
+    content_type: Optional[str] = None
+    step_id: Optional[str] = None
+    file_size_bytes: Optional[int] = None
+    captured_at: Optional[datetime] = None
+    evidence_metadata: Optional[Dict[str, Any]] = None
+    created_at: datetime

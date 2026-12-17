@@ -73,8 +73,50 @@ Future phases implement concrete adapters without altering `ExecutionManager`, A
   - Before writing `dom_snapshot` evidence, values from `input[type='password']`, configured `DomSnapshotConfig.sensitive_selectors`, task `input_value` secrets, custom `sensitive_patterns`, Bearer/Basic auth headers, JWT tokens, and sensitive key/label patterns are redacted to `[REDACTED]`. Cookies, storage, and headers are never captured or placed in evidence metadata.
   - Post-navigation validation checks `page.url` after `page.goto()` cleanly, and pre-navigation SSRF/origin validation blocks unauthorized URLs, `javascript:`/`vbscript:`/`data:` schemes, and code evaluation payloads. **Known Egress Redirect Limitation:** Chromium's C++ network stack follows server-side `3xx` `Location` redirects before Python hooks inspect hops; blocking malicious `3xx` redirects prior to TCP connection requires an egress SSRF proxy / firewall layer (out of scope for Phase 3.5).
   - `failure_policy` supports `stop_on_failure` (default, marking trailing steps `skipped`) and `continue_on_failure`; worker crashes (`PLAYWRIGHT_WORKER_CRASHED`) never emit false evidence references.
-- **Database Persistence & Binary Installation Limitations**:
-  - PostgreSQL `Evidence` DB persistence, S3 object storage, `Report` generation integration, and Firefox/WebKit binary downloads (`python -m playwright install firefox webkit`) are deferred to later phases.
+- **Known Architectural & Scope Limitations**:
+  - **PostgreSQL `Evidence` Persistence Implemented (Phase 3.6):** See Section 4 below for `EvidenceStore` <-> PostgreSQL integration. S3 object storage, `Report` generation integration, API evidence endpoints, and Firefox/WebKit binary downloads (`python -m playwright install firefox webkit`) remain deferred to later phases.
 
 ### 3. Registration in ExecutionManager & Celery Integration
 Register both engines in an `ExecutionManager([LocustExecutionEngine(), PlaywrightExecutionEngine()])` instance inside the worker runtime. Future Celery `execute_test_run_task()` will build an `ExecutionRequest` from `TestRun` + approved `WorkflowVersion`s, call `manager.execute(request)`, and persist `ExecutionResult` into `TestResult`, `PerformanceMetric`, `Evidence`, and `Defect` tables.
+
+---
+
+## 4. Browser Evidence Persistence Architecture (Phase 3.6)
+
+### End-to-End Persistence Flow
+1. **Capture & Local Store**: `playwright_worker.py` captures viewport/full-page screenshots or sanitized DOM snapshots and atomically stores bytes in `EvidenceStore` (`LocalEvidenceStore`).
+2. **IPC Metadata Pointer**: Worker emits lightweight `EvidenceRef` JSON metadata (zero DB access inside `playwright_worker.py` and zero raw binaries over IPC).
+3. **Parent Verification**: `PlaywrightExecutionEngine` verifies every `EvidenceRef` artifact in `LocalEvidenceStore` before returning `EngineExecutionResult`.
+4. **Service Verification & DB Persistence**: `EvidenceService` (`app/services/evidence_service.py`) validates run status, `result_id` ownership, relative path boundaries, and re-verifies artifact presence/size in `EvidenceStore`, then delegates to `EvidenceRepository` (`app/repositories/domain.py`) inside a single atomic transaction against the existing `evidence` table (`app/models/Evidence.py`).
+5. **Authorized Retrieval**: `EvidenceService` retrieves `EvidenceOut` DTOs or streams verified artifact bytes via `EvidenceStore.read_artifact(...)` only after enforcing project ownership/RBAC via `TestRunService.get_run_or_403(...)`.
+
+### `EvidenceStore` vs PostgreSQL Responsibilities
+- **`EvidenceStore` (`app/execution/evidence_store.py`)**: Owns binary/JSON artifact storage (`run-<test_run_id>/<generated_filename>`), atomic writes, byte-size bounds, path containment, existence/readability verification, listing per-run files, and safe single-file deletion during orphan cleanup.
+- **PostgreSQL (`evidence` table via `EvidenceRepository`)**: Stores queryable metadata (`evidence_id`, `test_run_id`, `result_id`, `defect_id`, `evidence_type`, relative `storage_path`, `content_type`, `step_id`, `file_size_bytes`, `captured_at`, sanitized `evidence_metadata`, `created_at`) and enforces uniqueness via PK `evidence_id` and `uq_evidence_run_storage_path`. No raw binary blobs or absolute host filesystem paths are stored in PostgreSQL or returned in `EvidenceOut`.
+
+### Database Relationships & Migration `0004_evidence_metadata`
+- Reuses `app.models.Evidence`, `TestRun`, `TestResult`, and `Defect` without creating duplicate tables or inventing unsupported FKs.
+- **Migration `alembic/versions/0004_evidence_metadata.py`** adds four nullable metadata columns (`step_id`, `file_size_bytes`, `captured_at`, `evidence_metadata`), `ck_evidence_file_size_non_neg`, `uq_evidence_run_storage_path`, and `idx_evidence_result_id`.
+- **Schema Relationship Gap (`workflow_id` / `task_id`)**: `evidence` links directly to `test_runs` (`test_run_id`), `test_results` (`result_id`), and `defects` (`defect_id`), but has no direct foreign key to `workflows` or `simulation_tasks`. When `result_id` is linked, workflow/task lineage resolves via `TestResult.task_id -> SimulationTask.workflow_id` and `TestResult.execution_id -> WorkflowExecution.version_id`; for standalone captures without a persisted `TestResult`, sanitized `task_id`/`workflow_id` identifiers are recorded inside `evidence_metadata`. If strict relational querying by task/workflow without `TestResult` becomes necessary later, the smallest schema extension would be adding nullable `task_id UUID REFERENCES simulation_tasks(task_id) ON DELETE SET NULL` to `evidence`.
+
+### Transaction Behavior & Orphan Cleanup Strategy
+- All artifacts in a batch are verified *before* staging DB inserts; missing/mismatched artifacts fail fast without committing partial rows.
+- `SQLAlchemyError` / `OperationalError` / `IntegrityError` triggers `db.rollback()` and raises an explicit domain exception (`ServiceUnavailableError`, `ConflictError`, or `AppError`)—failures are never silently reported as persisted.
+- Failed DB commits, worker crashes mid-write, or run cancellations after file creation can leave unreferenced files on disk (**orphaned artifacts**). `EvidenceService.find_orphaned_artifacts(...)` reconciles `EvidenceStore.list_run_artifacts(...)` against PostgreSQL `evidence` rows (and flags broken DB links if files vanish), while `EvidenceService.cleanup_orphaned_artifacts(..., dry_run=False)` deletes only unpersisted files within `run-<test_run_id>/`. Callers may also opt into `cleanup_orphans_on_rollback=True` during persistence.
+
+### Evidence Retrieval Security & Privacy
+- Read and cleanup operations enforce `TestRunService.get_run_or_403` (project owner or `admin`), and write/cleanup operations enforce `ensure_writer` (blocking `viewer` accounts).
+- Relative identifier validation (`validate_relative_storage_path`) rejects blank strings, leading `/`, `\`, Windows drive prefixes, `.`/`..` traversal segments, NUL bytes, and cross-run prefixes (`storage_path` must remain under `run-<test_run_id>/`).
+- `sanitize_evidence_metadata` drops path-exposure keys (`root_dir`, `abs_path`, `local_path`, etc.) and redacts credentials, cookies, Bearer/Basic tokens, JWT tokens, headers, and browser storage state before DB persistence and prior to returning `EvidenceOut`.
+
+### PostgreSQL Migration & Persistence Verification (Phase 3.7)
+- **Verified Target Database**: Local PostgreSQL **18.0** (`180000`, `PostgreSQL 18.0 on x86_64-windows`) using isolated dedicated test databases (`testpilot_ai_test` and ephemeral per-run migration DBs — never the primary `testpilot_ai` database).
+- **Verified Alembic Revision**: `alembic upgrade head` executed cleanly from base through `0001_initial_schema -> 0002_reconciled_schema -> 0003_stage7_updates -> 0004_evidence_metadata (head)`, and reversible `downgrade 0003_stage7_updates` + re-upgrade to `0004_evidence_metadata` succeeded while preserving pre-existing `evidence` rows.
+- **Verified PostgreSQL Schema (`public.evidence`)**:
+  - Added columns verified via `information_schema.columns`: `step_id` (`varchar(100)`, nullable), `file_size_bytes` (`int4`, nullable), `captured_at` (`timestamptz`, nullable), and `evidence_metadata` (`jsonb`, nullable; aligned with `Evidence.evidence_metadata` via `.with_variant(postgresql.JSONB(), "postgresql")`).
+  - Constraints & indexes verified via `pg_constraint` / `pg_indexes`: `ck_evidence_file_size_non_neg`, `ck_evidence_type`, `uq_evidence_run_storage_path` (`UNIQUE (test_run_id, storage_path)`), `evidence_pkey`, `idx_evidence_test_run_id`, and `idx_evidence_result_id`.
+- **Verified PostgreSQL Integration Behavior (`tests/test_postgresql_evidence_migration.py`)**: Screenshot/DOM snapshot persistence, run & result retrieval, idempotent vs strict duplicate handling, SQL-level `uq_evidence_run_storage_path` and `ck_evidence_file_size_non_neg` enforcement, atomic missing-artifact batch rejection, PostgreSQL transaction rollback, and owner/viewer RBAC rejection.
+- **Remaining Database & Platform Limitations**:
+  - Direct FK columns for `workflows`/`simulation_tasks` on `evidence` remain absent (workflow/task correlation uses `TestResult` or sanitized `evidence_metadata`).
+  - Earlier pre-Phase-3.6 tables (`workflow_executions`, `workflow_versions`, `simulation_tasks`, `test_runs`) still show minor `alembic check` type/index metadata differences between ORM models and migrations `0001`–`0003` (outside `evidence`).
+  - S3/object storage, FastAPI evidence endpoints, report-generation integration, and Celery task persistence hooks remain deferred to later phases.

@@ -9,6 +9,7 @@ from app.models import (
     AgentExecution,
     Application,
     Defect,
+    Evidence,
     PerformanceMetric,
     Persona,
     PersonaWorkflow,
@@ -480,6 +481,136 @@ class TestRunRepository:
             .all()
         )
         return results, defects, metrics
+
+
+class EvidenceRepository:
+    """Repository managing SQLAlchemy persistence and lookup for Evidence metadata records."""
+
+    @staticmethod
+    def get_by_id(db: Session, evidence_id: uuid.UUID) -> Optional[Evidence]:
+        return db.get(Evidence, evidence_id)
+
+    @staticmethod
+    def get_by_run_and_storage_path(
+        db: Session,
+        test_run_id: uuid.UUID,
+        storage_path: str,
+    ) -> Optional[Evidence]:
+        stmt = select(Evidence).where(
+            Evidence.test_run_id == test_run_id,
+            Evidence.storage_path == storage_path,
+        )
+        return db.execute(stmt).scalar_one_or_none()
+
+    @staticmethod
+    def create(
+        db: Session,
+        *,
+        test_run_id: uuid.UUID,
+        evidence_type: str,
+        storage_path: str,
+        evidence_id: Optional[uuid.UUID] = None,
+        result_id: Optional[uuid.UUID] = None,
+        defect_id: Optional[uuid.UUID] = None,
+        content_type: Optional[str] = None,
+        step_id: Optional[str] = None,
+        file_size_bytes: Optional[int] = None,
+        captured_at: Optional[datetime] = None,
+        evidence_metadata: Optional[Dict[str, Any]] = None,
+    ) -> Evidence:
+        rec = Evidence(
+            evidence_id=evidence_id or uuid.uuid4(),
+            test_run_id=test_run_id,
+            result_id=result_id,
+            defect_id=defect_id,
+            evidence_type=evidence_type,
+            storage_path=storage_path,
+            content_type=content_type,
+            step_id=step_id,
+            file_size_bytes=file_size_bytes,
+            captured_at=captured_at,
+            evidence_metadata=evidence_metadata,
+        )
+        db.add(rec)
+        db.flush()
+        db.refresh(rec)
+        return rec
+
+    @staticmethod
+    def list_all_by_run(db: Session, test_run_id: uuid.UUID) -> List[Evidence]:
+        stmt = (
+            select(Evidence)
+            .where(Evidence.test_run_id == test_run_id)
+            .order_by(Evidence.captured_at.asc(), Evidence.created_at.asc())
+        )
+        return list(db.execute(stmt).scalars().all())
+
+    @staticmethod
+    def list_by_run(
+        db: Session,
+        test_run_id: uuid.UUID,
+        evidence_type: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+        sort_by: Optional[str] = None,
+        sort_order: str = "asc",
+    ) -> Tuple[List[Evidence], Dict[str, int]]:
+        stmt = select(Evidence).where(Evidence.test_run_id == test_run_id)
+        if evidence_type:
+            stmt = stmt.where(Evidence.evidence_type == evidence_type)
+        return paginate_query(
+            db,
+            Evidence,
+            stmt,
+            sort_fields={
+                "created_at": Evidence.created_at,
+                "captured_at": Evidence.captured_at,
+                "evidence_type": Evidence.evidence_type,
+            },
+            default_sort="created_at",
+            page=page,
+            page_size=page_size,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
+
+    @staticmethod
+    def list_all_by_result(db: Session, result_id: uuid.UUID) -> List[Evidence]:
+        stmt = (
+            select(Evidence)
+            .where(Evidence.result_id == result_id)
+            .order_by(Evidence.captured_at.asc(), Evidence.created_at.asc())
+        )
+        return list(db.execute(stmt).scalars().all())
+
+    @staticmethod
+    def list_by_result(
+        db: Session,
+        result_id: uuid.UUID,
+        evidence_type: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+        sort_by: Optional[str] = None,
+        sort_order: str = "asc",
+    ) -> Tuple[List[Evidence], Dict[str, int]]:
+        stmt = select(Evidence).where(Evidence.result_id == result_id)
+        if evidence_type:
+            stmt = stmt.where(Evidence.evidence_type == evidence_type)
+        return paginate_query(
+            db,
+            Evidence,
+            stmt,
+            sort_fields={
+                "created_at": Evidence.created_at,
+                "captured_at": Evidence.captured_at,
+                "evidence_type": Evidence.evidence_type,
+            },
+            default_sort="created_at",
+            page=page,
+            page_size=page_size,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
 
 
 class ReportRepository:

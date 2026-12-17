@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Optional
+from typing import List, Optional
 import uuid
 
 DEFAULT_EVIDENCE_ROOT_DIR = Path(tempfile.gettempdir()) / "testpilot_ai_evidence"
@@ -71,6 +71,14 @@ class EvidenceStore(ABC):
     @abstractmethod
     def read_artifact(self, storage_path: str) -> bytes:
         """Read an existing artifact safely by relative storage_path."""
+
+    @abstractmethod
+    def list_run_artifacts(self, test_run_id: uuid.UUID | str) -> List[str]:
+        """Return relative storage_paths for all persisted artifacts belonging to test_run_id."""
+
+    @abstractmethod
+    def delete_artifact(self, storage_path: str) -> bool:
+        """Safely delete an artifact by relative storage_path. Returns True if deleted."""
 
 
 class LocalEvidenceStore(EvidenceStore):
@@ -204,3 +212,35 @@ class LocalEvidenceStore(EvidenceStore):
         resolved = self.resolve_safe_path(storage_path)
         self.verify_artifact(storage_path)
         return resolved.read_bytes()
+
+    def list_run_artifacts(self, test_run_id: uuid.UUID | str) -> List[str]:
+        """List relative artifact identifiers stored under the isolated run-<uuid> directory."""
+        try:
+            normalized_run_id = str(uuid.UUID(str(test_run_id)))
+        except (ValueError, TypeError) as exc:
+            raise EvidencePathError("test_run_id must be a valid UUID.") from exc
+
+        run_dir_name = f"run-{normalized_run_id}"
+        run_dir = (self._root_dir / run_dir_name).resolve()
+        if not run_dir.is_relative_to(self._root_dir) or run_dir == self._root_dir:
+            raise EvidencePathError("Run directory escaped configured evidence root.")
+        if not run_dir.is_dir():
+            return []
+
+        paths: List[str] = []
+        for entry in sorted(run_dir.iterdir(), key=lambda p: p.name):
+            if entry.is_file() and not entry.name.startswith(".tmp_"):
+                rel = f"{run_dir_name}/{entry.name}"
+                self.resolve_safe_path(rel)
+                paths.append(rel)
+        return paths
+
+    def delete_artifact(self, storage_path: str) -> bool:
+        """Delete a single artifact strictly inside root_dir by validated relative storage_path."""
+        resolved = self.resolve_safe_path(storage_path)
+        if not resolved.exists():
+            return False
+        if not resolved.is_file():
+            raise EvidencePathError("Refusing to delete non-file evidence entry.")
+        resolved.unlink(missing_ok=True)
+        return True
