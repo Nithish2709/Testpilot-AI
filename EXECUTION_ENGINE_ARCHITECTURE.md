@@ -120,3 +120,6 @@ Register both engines in an `ExecutionManager([LocustExecutionEngine(), Playwrig
   - Direct FK columns for `workflows`/`simulation_tasks` on `evidence` remain absent (workflow/task correlation uses `TestResult` or sanitized `evidence_metadata`).
   - Earlier pre-Phase-3.6 tables (`workflow_executions`, `workflow_versions`, `simulation_tasks`, `test_runs`) still show minor `alembic check` type/index metadata differences between ORM models and migrations `0001`–`0003` (outside `evidence`).
   - S3/object storage, FastAPI evidence endpoints, report-generation integration, and Celery task persistence hooks remain deferred to later phases.
+
+
+
