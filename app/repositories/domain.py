@@ -663,6 +663,98 @@ class EvidenceRepository:
         return {row[0]: row[1] for row in db.execute(stmt).all()}
 
 
+class TestResultRepository:
+    """Repository managing SQLAlchemy persistence and lookup for TestResult records."""
+
+    @staticmethod
+    def get_by_id(db: Session, result_id: uuid.UUID) -> Optional[TestResult]:
+        return db.get(TestResult, result_id)
+
+    @staticmethod
+    def create(
+        db: Session,
+        *,
+        test_run_id: uuid.UUID,
+        test_name: str,
+        status: str,
+        result_id: Optional[uuid.UUID] = None,
+        task_id: Optional[uuid.UUID] = None,
+        execution_id: Optional[uuid.UUID] = None,
+        error_message: Optional[str] = None,
+        expected_value: Optional[Any] = None,
+        actual_value: Optional[Any] = None,
+        executed_at: Optional[datetime] = None,
+    ) -> TestResult:
+        rec = TestResult(
+            result_id=result_id or uuid.uuid4(),
+            test_run_id=test_run_id,
+            task_id=task_id,
+            execution_id=execution_id,
+            test_name=test_name[:150],
+            status=status,
+            error_message=error_message,
+            expected_value=expected_value,
+            actual_value=actual_value,
+            executed_at=executed_at or datetime.now(timezone.utc),
+        )
+        db.add(rec)
+        db.flush()
+        db.refresh(rec)
+        return rec
+
+    @staticmethod
+    def list_by_run(db: Session, test_run_id: uuid.UUID) -> List[TestResult]:
+        stmt = (
+            select(TestResult)
+            .where(TestResult.test_run_id == test_run_id)
+            .order_by(TestResult.executed_at.asc(), TestResult.result_id.asc())
+        )
+        return list(db.execute(stmt).scalars().all())
+
+
+class PerformanceMetricRepository:
+    """Repository managing SQLAlchemy persistence and lookup for PerformanceMetric records."""
+
+    @staticmethod
+    def get_by_id(db: Session, metric_id: uuid.UUID) -> Optional[PerformanceMetric]:
+        return db.get(PerformanceMetric, metric_id)
+
+    @staticmethod
+    def create(
+        db: Session,
+        *,
+        test_run_id: uuid.UUID,
+        metric_name: str,
+        metric_value: float,
+        unit: str,
+        metric_id: Optional[uuid.UUID] = None,
+        labels: Optional[Dict[str, Any]] = None,
+        recorded_at: Optional[datetime] = None,
+    ) -> PerformanceMetric:
+        rec = PerformanceMetric(
+            metric_id=metric_id or uuid.uuid4(),
+            test_run_id=test_run_id,
+            metric_name=metric_name[:100],
+            metric_value=float(metric_value),
+            unit=unit[:30],
+            labels=labels,
+            recorded_at=recorded_at or datetime.now(timezone.utc),
+        )
+        db.add(rec)
+        db.flush()
+        db.refresh(rec)
+        return rec
+
+    @staticmethod
+    def list_by_run(db: Session, test_run_id: uuid.UUID) -> List[PerformanceMetric]:
+        stmt = (
+            select(PerformanceMetric)
+            .where(PerformanceMetric.test_run_id == test_run_id)
+            .order_by(PerformanceMetric.recorded_at.asc(), PerformanceMetric.metric_id.asc())
+        )
+        return list(db.execute(stmt).scalars().all())
+
+
 class ReportRepository:
     @staticmethod
     def get_by_id(db: Session, report_id: uuid.UUID) -> Optional[Report]:

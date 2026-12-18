@@ -186,6 +186,24 @@ def validate_relative_storage_path(
     return normalized
 
 
+def sanitize_text_secrets(
+    value: str,
+    *,
+    extra_secrets: Optional[Iterable[str]] = None,
+    forbidden_roots: Sequence[str] = (),
+) -> str:
+    """Redact credentials, tokens, URL userinfo, and host root paths from arbitrary text."""
+    sanitized = _BEARER_OR_JWT_RE.sub("[REDACTED]", value)
+    sanitized = _URL_USERINFO_RE.sub(r"\1[REDACTED]:[REDACTED]@", sanitized)
+    for secret in extra_secrets or ():
+        if secret and secret in sanitized:
+            sanitized = sanitized.replace(secret, "[REDACTED]")
+    for root_str in forbidden_roots:
+        if root_str and root_str in sanitized:
+            sanitized = sanitized.replace(root_str, "[REDACTED_PATH]")
+    return sanitized
+
+
 def _sanitize_value(
     value: Any,
     *,
@@ -214,15 +232,9 @@ def _sanitize_value(
         ]
 
     if isinstance(value, str):
-        sanitized = _BEARER_OR_JWT_RE.sub("[REDACTED]", value)
-        sanitized = _URL_USERINFO_RE.sub(r"\1[REDACTED]:[REDACTED]@", sanitized)
-        for secret in secret_texts:
-            if secret and secret in sanitized:
-                sanitized = sanitized.replace(secret, "[REDACTED]")
-        for root_str in forbidden_roots:
-            if root_str and root_str in sanitized:
-                sanitized = sanitized.replace(root_str, "[REDACTED_PATH]")
-        return sanitized
+        return sanitize_text_secrets(
+            value, extra_secrets=secret_texts, forbidden_roots=forbidden_roots
+        )
 
     return value
 
@@ -394,6 +406,7 @@ class EvidenceService:
         on_duplicate: Literal["ignore", "raise"] = "ignore",
         cleanup_orphans_on_rollback: bool = False,
         actor_id: Optional[uuid.UUID] = None,
+        auto_commit: bool = True,
     ) -> List[Evidence]:
         if not prepared_items:
             return []
@@ -437,9 +450,12 @@ class EvidenceService:
                 results.append(created)
                 created_paths.append(item["storage_path"])
 
-            db.commit()
-            for rec in results:
-                db.refresh(rec)
+            if auto_commit:
+                db.commit()
+                for rec in results:
+                    db.refresh(rec)
+            else:
+                db.flush()
 
             if created_paths:
                 log_audit_event(
@@ -516,6 +532,7 @@ class EvidenceService:
         on_duplicate: Literal["ignore", "raise"] = "ignore",
         cleanup_orphans_on_rollback: bool = False,
         extra_secrets: Optional[Iterable[str]] = None,
+        auto_commit: bool = True,
     ) -> EvidenceOut:
         """Verify an EvidenceStore artifact and atomically persist its PostgreSQL metadata row."""
         run = EvidenceService._resolve_authorized_run_for_write(db, test_run_id, current_user)
@@ -544,6 +561,7 @@ class EvidenceService:
             on_duplicate=on_duplicate,
             cleanup_orphans_on_rollback=cleanup_orphans_on_rollback,
             actor_id=current_user.user_id if current_user else None,
+            auto_commit=auto_commit,
         )
         return _to_safe_evidence_out(persisted[0], evidence_store=evidence_store)
 
@@ -563,6 +581,7 @@ class EvidenceService:
         allow_cancelled: bool = False,
         cleanup_orphans_on_rollback: bool = False,
         extra_secrets: Optional[Iterable[str]] = None,
+        auto_commit: bool = True,
     ) -> List[EvidenceOut]:
         """Persist all verified evidence metadata produced by an EngineExecutionResult."""
         run = EvidenceService._resolve_authorized_run_for_write(db, test_run_id, current_user)
@@ -648,6 +667,7 @@ class EvidenceService:
             on_duplicate=on_duplicate,
             cleanup_orphans_on_rollback=cleanup_orphans_on_rollback,
             actor_id=current_user.user_id if current_user else None,
+            auto_commit=auto_commit,
         )
         return [_to_safe_evidence_out(rec, evidence_store=evidence_store) for rec in persisted]
 
@@ -666,6 +686,7 @@ class EvidenceService:
         allow_cancelled: bool = False,
         cleanup_orphans_on_rollback: bool = False,
         extra_secrets: Optional[Iterable[str]] = None,
+        auto_commit: bool = True,
     ) -> List[EvidenceOut]:
         """Persist verified evidence across all engine results within an ExecutionResult."""
         saved: List[EvidenceOut] = []
@@ -685,6 +706,7 @@ class EvidenceService:
                     allow_cancelled=allow_cancelled,
                     cleanup_orphans_on_rollback=cleanup_orphans_on_rollback,
                     extra_secrets=extra_secrets,
+                    auto_commit=auto_commit,
                 )
             )
         return saved

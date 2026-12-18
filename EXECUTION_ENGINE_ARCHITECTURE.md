@@ -173,5 +173,24 @@ Because local filesystem unlinks and PostgreSQL transactions cannot share a sing
 - **Celery Cleanup Task (`testpilot.cleanup_evidence` in `app/workers/tasks.py`)**: Executes `run_lifecycle_cleanup()` asynchronously outside HTTP handlers, enforces single-flight concurrency via `CacheBackend.acquire_lock("lock:evidence_cleanup")` / `release_lock`, supports `dry_run`, logs structured task summaries, and configures bounded retries (`max_retries=2`, `default_retry_delay=30`) on transient DB/IO failures.
 - **Scheduling Gap & Remaining Limitations**: Periodic scheduling (e.g., Celery Beat crontab entry) is intentionally left to deployment configuration rather than introducing a separate in-process scheduler daemon. Frontend evidence UI, S3 object storage, and report-generation integration remain out of scope.
 
+---
+
+## 7. Unified Execution Result Processing (Phase 4.1)
+
+### Architecture & Result Normalization (`app/services/result_processing_service.py`)
+`ResultProcessingService` converts heterogeneous engine outputs (`ExecutionResult` and `EngineExecutionResult` from Locust and Playwright) into normalized intermediate structures (`NormalizedStepResult`, `NormalizedMetricRecord`, `NormalizedExecutionBundle`) and persists them into the existing PostgreSQL schema (`TestResult`, `PerformanceMetric`, and `Evidence`):
+- **Engine-to-Database Mapping**:
+  - `StepOutcome` -> `TestResult`: maps `status` (`passed`, `failed`, `skipped`, `error`), `test_name`, sanitized `error_message` & `expected_value`, optional valid `task_id` (`SimulationTask` FK) and `execution_id` (`WorkflowExecution` FK), plus structured JSON in `actual_value` preserving `engine_type`, `execution_status`, `workflow_id`, `task_id`, `step_id`, `step_order`, `started_at`, `completed_at`, `duration_ms`, `http_status_code`, `error_category`, `evidence_ids`, and sanitized engine context.
+  - Engine-level `FAILED` outcomes (when worker crashed or errored without step coverage) -> synthesized `TestResult` with `status="error"` and deterministic `error_category` (`worker_crash`, `timeout`, `execution_error`, `assertion_failure`, etc.).
+  - `MetricSample` -> `PerformanceMetric`: persists measured metrics (`total_requests`, `failed_requests`, `throughput`, `error_rate`, `avg_response_time`, `median_response_time`, `p95_response_time`, `p99_response_time`, `min_response_time`, `max_response_time`, Playwright step counts) alongside measurement intervals (`interval_started_at`, `interval_ended_at`, `measurement_interval_seconds`), `canonical_metric`, and sanitized engine metadata in `labels`. Unavailable metrics are never fabricated.
+- **Evidence Association Flow**: After `TestResult` records are flushed inside the transaction, `ResultProcessingService` delegates to `EvidenceService.persist_engine_result(..., auto_commit=False)`, linking Playwright screenshot and DOM snapshot `Evidence` rows to their exact `TestResult.result_id` while enforcing duplicate prevention, relative path validation, and missing-artifact checks.
+- **Transaction, Reference & Idempotency Guarantees**:
+  - Validates `TestRun` existence, RBAC/ownership, cancellation rules, `Workflow` project membership, and `SimulationTask` / `WorkflowExecution` run membership prior to persistence.
+  - Executes `TestResult`, `PerformanceMetric`, `Evidence`, and terminal `TestRun` status transitions under **one atomic DB commit**—any missing evidence artifact or DB failure rolls back everything safely.
+  - Uses deterministic UUIDv5 keys for `result_id` and `metric_id` alongside existing `Evidence` uniqueness controls so duplicate processing is idempotent (`on_duplicate="ignore"`) or explicitly rejected (`on_duplicate="raise"`).
+- **Phase 4.1 Test Verification & Remaining Limitations**:
+  - Verified in `tests/test_result_processing.py` across Playwright success/failure/timeout/skipped steps, Locust metrics without fabrication, hybrid partial failures, evidence-to-result linking, idempotent & strict duplicate handling, atomic rollback, missing test run, invalid task/workflow/execution associations, cancelled executions, and secret redaction.
+  - **Remaining Limitations**: `locust_worker.py` currently emits average/min/max response times, throughput, error rate, and counts (percentiles such as median/p95/p99 are normalized when present in engine output rather than fabricated); `execute_test_run_task` Celery orchestration, AI result analysis, Defect persistence, and Report generation remain deferred to subsequent phases.
+
 
 

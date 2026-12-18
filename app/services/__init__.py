@@ -6,10 +6,16 @@ from app.services.evidence_service import (
     EvidenceReconciliationReport,
     EvidenceService,
 )
+from app.services.result_processing_service import (
+    ResultProcessingReport,
+    ResultProcessingService,
+)
 
 __all__ = [
     "EvidenceDeletionResult",
     "EvidenceLifecycleReport",
     "EvidenceReconciliationReport",
     "EvidenceService",
+    "ResultProcessingReport",
+    "ResultProcessingService",
 ]
