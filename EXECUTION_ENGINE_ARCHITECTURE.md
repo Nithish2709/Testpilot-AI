@@ -119,7 +119,30 @@ Register both engines in an `ExecutionManager([LocustExecutionEngine(), Playwrig
 - **Remaining Database & Platform Limitations**:
   - Direct FK columns for `workflows`/`simulation_tasks` on `evidence` remain absent (workflow/task correlation uses `TestResult` or sanitized `evidence_metadata`).
   - Earlier pre-Phase-3.6 tables (`workflow_executions`, `workflow_versions`, `simulation_tasks`, `test_runs`) still show minor `alembic check` type/index metadata differences between ORM models and migrations `0001`–`0003` (outside `evidence`).
-  - S3/object storage, FastAPI evidence endpoints, report-generation integration, and Celery task persistence hooks remain deferred to later phases.
+  - S3/object storage, report-generation integration, and Celery task persistence hooks remain deferred to later phases.
+
+---
+
+## 5. Secure Evidence Retrieval API (Phase 3.8)
+
+### Implemented Endpoints (`app/api/v1/evidence.py`)
+- **`GET /api/v1/test-runs/{test_run_id}/evidence`**: Lists paginated (`page`, `page_size`, `sort_by`, `sort_order`) and optionally type-filtered `EvidenceOut` records via `EvidenceService.list_by_run()` wrapped in the standard `ApiResponse[PaginatedData[EvidenceOut]]` envelope.
+- **`GET /api/v1/evidence/{evidence_id}`**: Retrieves a single `EvidenceOut` DTO via `EvidenceService.get_evidence_or_403()` wrapped in `ApiResponse[EvidenceOut]`.
+- **`GET /api/v1/evidence/{evidence_id}/content`**: Streams verified screenshot bytes or sanitized DOM snapshot JSON directly via `StreamingResponse` (not wrapped in JSON) using FastAPI's `get_evidence_store()` dependency (`app/api/deps.py`, backed by `Settings.evidence_root_dir` / `LocalEvidenceStore`).
+
+### Authorization, Artifact Retrieval & Error Handling
+- Reuses existing JWT authentication (`get_current_user`) and project/run ownership rules (`TestRunService.get_run_or_403`):
+  - **Unauthenticated**: `401` (`MISSING_TOKEN` / `INVALID_TOKEN`).
+  - **Admin & Project Owner/Developer**: full read access.
+  - **Viewer**: read-only access permitted when owning the project (`get_run_or_403` allows read, while `ensure_writer` restricts writes); unrelated viewers are denied.
+  - **Cross-Project Access**: `/test-runs/{test_run_id}/evidence` returns `403` (`FORBIDDEN_PROJECT_ACCESS`, matching `/test-runs/{id}/results`), whereas `/evidence/{evidence_id}` and `/evidence/{evidence_id}/content` catch `AuthorizationError` and return the identical `404` `EVIDENCE_NOT_FOUND` envelope returned for missing records so attackers cannot probe `evidence_id` existence.
+- **Artifact & Header Safety**:
+  - Client requests never supply filesystem paths; `EvidenceService.retrieve_artifact_bytes()` validates stored paths against `run-<test_run_id>/` and `LocalEvidenceStore.resolve_safe_path()` (`422 INVALID_EVIDENCE_PATH` on tampered/traversal paths, `404 EVIDENCE_ARTIFACT_MISSING` when absent, `503 EVIDENCE_STORAGE_ERROR` on storage read errors—without leaking host paths or stack traces).
+  - Content types are validated against a strict safe allowlist (`image/png`, `image/jpeg`, `application/json`, `text/plain`, `application/octet-stream`), DOM snapshots pass through defense-in-depth key/token sanitization (`_sanitize_dom_snapshot_bytes`), and responses carry server-generated `Content-Disposition: attachment; filename="..."`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
+- **Phase 3.8 Test Verification (`tests/test_evidence_api.py`)**: Verified listing, metadata retrieval, binary PNG download, sanitized DOM download, pagination/filtering, 401/403/404 ownership & non-leaking existence semantics, viewer policy, missing artifact `404`, path traversal/tampered path `422`, safe MIME fallback, and server-generated `Content-Disposition`.
+- **Remaining API Limitations**:
+  - `GET /api/v1/evidence/{evidence_id}/content` buffers the artifact payload from `LocalEvidenceStore.read_artifact()` before streaming; chunked streaming or pre-signed S3 URLs will be added with remote object storage integration.
+  - Evidence deletion, frontend evidence viewer, report-generation integration, and Celery task ingestion hooks remain out of scope.
 
 
 

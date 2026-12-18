@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.core.exceptions import AuthenticationError, AuthorizationError, RateLimitError
 from app.core.security import decode_token
 from app.db.session import get_session_factory
+from app.execution.evidence_store import DEFAULT_EVIDENCE_ROOT_DIR, EvidenceStore, LocalEvidenceStore
 from app.models import User
 from app.repositories.domain import UserRepository
 
@@ -24,6 +25,13 @@ def get_db_session() -> Generator[Session, None, None]:
         yield db
     finally:
         db.close()
+
+
+def get_evidence_store() -> EvidenceStore:
+    """Provide the configured EvidenceStore backend (overridable in tests)."""
+    settings = get_settings()
+    root = settings.evidence_root_dir or DEFAULT_EVIDENCE_ROOT_DIR
+    return LocalEvidenceStore(root_dir=root)
 
 
 def enforce_rate_limit(request: Request) -> None:

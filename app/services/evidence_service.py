@@ -754,6 +754,11 @@ class EvidenceService:
                 code="EVIDENCE_ARTIFACT_MISSING",
                 message="Evidence artifact file is missing or unreadable in storage.",
             ) from exc
+        except OSError as exc:
+            raise ServiceUnavailableError(
+                code="EVIDENCE_STORAGE_ERROR",
+                message="Evidence artifact could not be read from storage.",
+            ) from exc
 
         return _to_safe_evidence_out(rec, evidence_store=evidence_store), payload
 

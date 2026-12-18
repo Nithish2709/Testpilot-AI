@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     rate_limit_requests: int = 120
     rate_limit_window_seconds: int = 60
     ssrf_allow_private_in_tests: bool = False
+    evidence_root_dir: Optional[str] = None
 
     # Redis & Celery
     redis_url: str = "redis://localhost:6379/0"
