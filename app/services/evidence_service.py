@@ -1,12 +1,14 @@
 """Evidence persistence, retrieval, orphan reconciliation, and security service (Phase 3.6)."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Tuple
 import uuid
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from app.core.config import get_settings
 from app.core.exceptions import (
     AppError,
     ConflictError,
@@ -78,6 +80,40 @@ class EvidenceReconciliationReport:
     orphaned_storage_paths: List[str]
     broken_db_evidence_ids: List[uuid.UUID]
     deleted_storage_paths: List[str]
+
+
+@dataclass(frozen=True)
+class EvidenceDeletionResult:
+    """Outcome of deleting one Evidence metadata record and its artifact safely."""
+
+    evidence_id: uuid.UUID
+    deleted: bool
+    artifact_deleted: bool
+    artifact_existed: bool
+    orphan_pending_cleanup: bool = False
+    already_deleted: bool = False
+
+
+@dataclass(frozen=True)
+class EvidenceLifecycleReport:
+    """Summary of bounded retention, orphan reconciliation, and missing-artifact checks."""
+
+    enabled: bool
+    dry_run: bool
+    retention_days: int
+    cutoff_at: Optional[datetime]
+    batch_size: int
+    expired_candidates_count: int
+    expired_evidence_ids: List[uuid.UUID]
+    deleted_evidence_count: int
+    deleted_evidence_ids: List[uuid.UUID]
+    orphaned_artifacts_found: List[str]
+    deleted_orphans_count: int
+    deleted_orphan_paths: List[str]
+    missing_artifact_evidence_ids: List[uuid.UUID]
+    active_runs_protected_count: int
+    failed_operations: List[Dict[str, str]]
+    skipped_reason: Optional[str] = None
 
 
 def _safe_rollback(db: Session) -> None:
@@ -845,4 +881,369 @@ class EvidenceService:
             orphaned_storage_paths=report.orphaned_storage_paths,
             broken_db_evidence_ids=report.broken_db_evidence_ids,
             deleted_storage_paths=deleted,
+        )
+
+    @staticmethod
+    def calculate_retention_cutoff(
+        *,
+        retention_days: Optional[int] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> Tuple[int, Optional[datetime]]:
+        """Compute UTC retention cutoff timestamp; retention_days <= 0 disables age expiry."""
+        settings = get_settings()
+        days = settings.evidence_retention_days if retention_days is None else int(retention_days)
+        if days <= 0:
+            return 0, None
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        else:
+            ref_now = ref_now.astimezone(timezone.utc)
+        return days, ref_now - timedelta(days=days)
+
+    @staticmethod
+    def delete_evidence(
+        db: Session,
+        *,
+        evidence_id: uuid.UUID,
+        evidence_store: EvidenceStore,
+        current_user: Optional[User] = None,
+        ignore_missing: bool = False,
+    ) -> EvidenceDeletionResult:
+        """
+        Safely delete an evidence record and its artifact using DB-first two-phase deletion.
+
+        Order of operations:
+        1. Enforce writer RBAC (if user provided) and look up Evidence record.
+        2. Verify test run ownership (via TestRunService.get_run_or_403) and run eligibility
+           (queued/running runs are protected).
+        3. Validate stored relative path strictly inside storage root.
+        4. Delete DB row and commit atomically BEFORE deleting artifact on disk.
+           If DB commit fails, roll back and preserve the file intact.
+        5. Delete artifact in EvidenceStore; if already missing on disk, complete cleanly;
+           if filesystem unlink fails, record partial status so orphan cleanup can recover it.
+        """
+        if current_user is not None:
+            ensure_writer(current_user)
+
+        rec = EvidenceRepository.get_by_id(db, evidence_id)
+        if rec is None:
+            if ignore_missing:
+                return EvidenceDeletionResult(
+                    evidence_id=evidence_id,
+                    deleted=False,
+                    artifact_deleted=False,
+                    artifact_existed=False,
+                    already_deleted=True,
+                )
+            raise NotFoundError(code="EVIDENCE_NOT_FOUND", message="The requested evidence record does not exist.")
+
+        if current_user is not None:
+            run = TestRunService.get_run_or_403(db, rec.test_run_id, current_user)
+        else:
+            run = TestRunRepository.get_by_id(db, rec.test_run_id)
+            if not run:
+                raise NotFoundError(code="TEST_RUN_NOT_FOUND", message="The requested test run does not exist.")
+
+        if run.status in {"queued", "running"}:
+            raise ConflictError(
+                code="TEST_RUN_ACTIVE",
+                message="Cannot delete evidence belonging to a queued or running test run.",
+            )
+
+        safe_path = validate_relative_storage_path(
+            rec.storage_path,
+            test_run_id=rec.test_run_id,
+            evidence_store=evidence_store,
+        )
+        run_id = rec.test_run_id
+
+        # Phase 1: Delete PostgreSQL metadata first; never delete disk artifact before DB commit succeeds.
+        try:
+            EvidenceRepository.delete_by_id(db, evidence_id)
+            db.commit()
+        except (OperationalError, InterfaceError) as exc:
+            _safe_rollback(db)
+            log_audit_event(
+                "EVIDENCE_DELETE",
+                actor_id=str(current_user.user_id) if current_user else "system",
+                resource_type="evidence",
+                resource_id=str(evidence_id),
+                outcome="failed",
+                metadata={"error_code": "DATABASE_UNAVAILABLE"},
+            )
+            raise ServiceUnavailableError(
+                code="DATABASE_UNAVAILABLE",
+                message="Database is unavailable; evidence could not be deleted.",
+            ) from exc
+        except SQLAlchemyError as exc:
+            _safe_rollback(db)
+            log_audit_event(
+                "EVIDENCE_DELETE",
+                actor_id=str(current_user.user_id) if current_user else "system",
+                resource_type="evidence",
+                resource_id=str(evidence_id),
+                outcome="failed",
+                metadata={"error_code": "EVIDENCE_DELETION_FAILED"},
+            )
+            raise AppError(
+                code="EVIDENCE_DELETION_FAILED",
+                message="Database transaction failed while deleting evidence metadata.",
+                status_code=500,
+            ) from exc
+
+        # Phase 2: Delete artifact file from EvidenceStore after DB commit succeeds.
+        artifact_deleted = False
+        artifact_existed = False
+        orphan_pending = False
+        try:
+            artifact_deleted = evidence_store.delete_artifact(safe_path)
+            artifact_existed = artifact_deleted
+        except (OSError, EvidenceStorageError) as exc:
+            # DB row is committed-deleted; artifact stays safely inside root as an orphan for reconciliation.
+            artifact_existed = True
+            orphan_pending = True
+            logger.warning(
+                "evidence_artifact_delete_deferred_to_orphan_cleanup",
+                evidence_id=str(evidence_id),
+                test_run_id=str(run_id),
+                error_type=type(exc).__name__,
+            )
+
+        log_audit_event(
+            "EVIDENCE_DELETE",
+            actor_id=str(current_user.user_id) if current_user else "system",
+            resource_type="evidence",
+            resource_id=str(evidence_id),
+            outcome="partial" if orphan_pending else "success",
+            metadata={
+                "test_run_id": str(run_id),
+                "artifact_deleted": artifact_deleted,
+                "artifact_existed": artifact_existed,
+                "orphan_pending_cleanup": orphan_pending,
+            },
+        )
+
+        return EvidenceDeletionResult(
+            evidence_id=evidence_id,
+            deleted=True,
+            artifact_deleted=artifact_deleted,
+            artifact_existed=artifact_existed,
+            orphan_pending_cleanup=orphan_pending,
+            already_deleted=False,
+        )
+
+    @staticmethod
+    def run_lifecycle_cleanup(
+        db: Session,
+        *,
+        evidence_store: EvidenceStore,
+        retention_days: Optional[int] = None,
+        batch_size: Optional[int] = None,
+        dry_run: bool = False,
+        enabled: Optional[bool] = None,
+        now_utc: Optional[datetime] = None,
+        actor_id: Optional[str] = "system",
+    ) -> EvidenceLifecycleReport:
+        """
+        Execute bounded evidence retention deletion, orphan storage cleanup, and broken-link detection.
+
+        Never deletes evidence or artifacts belonging to active ('queued'/'running') test runs,
+        never steps outside configured storage root, isolates per-item failures, and supports dry-run.
+        """
+        settings = get_settings()
+        is_enabled = settings.evidence_cleanup_enabled if enabled is None else bool(enabled)
+        raw_batch = settings.evidence_cleanup_batch_size if batch_size is None else int(batch_size)
+        effective_batch = max(1, min(1000, raw_batch))
+        eff_days, cutoff_at = EvidenceService.calculate_retention_cutoff(
+            retention_days=retention_days,
+            now_utc=now_utc,
+        )
+
+        if not is_enabled:
+            log_audit_event(
+                "EVIDENCE_LIFECYCLE_CLEANUP",
+                actor_id=actor_id,
+                resource_type="evidence_lifecycle",
+                outcome="skipped",
+                metadata={"reason": "cleanup_disabled", "dry_run": dry_run},
+            )
+            return EvidenceLifecycleReport(
+                enabled=False,
+                dry_run=dry_run,
+                retention_days=eff_days,
+                cutoff_at=cutoff_at,
+                batch_size=effective_batch,
+                expired_candidates_count=0,
+                expired_evidence_ids=[],
+                deleted_evidence_count=0,
+                deleted_evidence_ids=[],
+                orphaned_artifacts_found=[],
+                deleted_orphans_count=0,
+                deleted_orphan_paths=[],
+                missing_artifact_evidence_ids=[],
+                active_runs_protected_count=0,
+                failed_operations=[],
+                skipped_reason="cleanup_disabled",
+            )
+
+        expired_ids: List[uuid.UUID] = []
+        deleted_ev_ids: List[uuid.UUID] = []
+        orphans_found: List[str] = []
+        deleted_orphan_paths: List[str] = []
+        missing_artifact_ids: List[uuid.UUID] = []
+        failed_ops: List[Dict[str, str]] = []
+        protected_active_runs: set[uuid.UUID] = set()
+
+        # 1. Expired evidence cleanup (only when retention_days > 0; active runs excluded in SQL)
+        if cutoff_at is not None:
+            # Count active runs holding any expired records for audit visibility
+            active_run_ids = EvidenceRepository.list_active_run_ids(db)
+            if active_run_ids:
+                active_expired_stmt = (
+                    select(Evidence.test_run_id)
+                    .where(Evidence.test_run_id.in_(list(active_run_ids)))
+                    .where(func.coalesce(Evidence.captured_at, Evidence.created_at) <= cutoff_at)
+                    .distinct()
+                )
+                protected_active_runs.update(db.execute(active_expired_stmt).scalars().all())
+
+            expired_rows = EvidenceRepository.list_expired_eligible(
+                db,
+                cutoff_at=cutoff_at,
+                limit=effective_batch,
+            )
+            expired_ids = [row.evidence_id for row in expired_rows]
+
+            if not dry_run:
+                for row in expired_rows:
+                    try:
+                        del_res = EvidenceService.delete_evidence(
+                            db,
+                            evidence_id=row.evidence_id,
+                            evidence_store=evidence_store,
+                            current_user=None,
+                            ignore_missing=True,
+                        )
+                        if del_res.deleted:
+                            deleted_ev_ids.append(row.evidence_id)
+                        if del_res.orphan_pending_cleanup:
+                            failed_ops.append(
+                                {
+                                    "target_id": str(row.evidence_id),
+                                    "phase": "storage_delete",
+                                    "error_code": "EVIDENCE_STORAGE_DELETE_FAILED",
+                                }
+                            )
+                    except AppError as exc:
+                        _safe_rollback(db)
+                        failed_ops.append(
+                            {
+                                "target_id": str(row.evidence_id),
+                                "phase": "db_delete",
+                                "error_code": exc.code,
+                            }
+                        )
+                    except Exception:
+                        _safe_rollback(db)
+                        failed_ops.append(
+                            {
+                                "target_id": str(row.evidence_id),
+                                "phase": "expired_delete",
+                                "error_code": "UNEXPECTED_CLEANUP_ERROR",
+                            }
+                        )
+
+        # 2. Scan storage root for orphaned artifacts (protecting active runs, bounded by batch_size)
+        store_run_ids = evidence_store.list_run_ids()
+        run_statuses = EvidenceRepository.get_run_statuses(db, store_run_ids)
+        for run_id in store_run_ids:
+            if len(orphans_found) >= effective_batch:
+                break
+            status_val = run_statuses.get(run_id)
+            if status_val in {"queued", "running"}:
+                protected_active_runs.add(run_id)
+                continue
+            try:
+                stored_paths = evidence_store.list_run_artifacts(run_id)
+                db_paths = {rec.storage_path for rec in EvidenceRepository.list_all_by_run(db, run_id)}
+                for rel_path in stored_paths:
+                    if rel_path not in db_paths:
+                        orphans_found.append(rel_path)
+                        if len(orphans_found) >= effective_batch:
+                            break
+            except (EvidenceStorageError, SQLAlchemyError):
+                failed_ops.append(
+                    {
+                        "target_id": str(run_id),
+                        "phase": "orphan_scan",
+                        "error_code": "ORPHAN_SCAN_FAILED",
+                    }
+                )
+
+        if not dry_run:
+            for rel_path in orphans_found:
+                try:
+                    safe_path = validate_relative_storage_path(rel_path, evidence_store=evidence_store)
+                    if evidence_store.delete_artifact(safe_path):
+                        deleted_orphan_paths.append(safe_path)
+                except (ValidationDomainError, EvidenceStorageError, OSError):
+                    failed_ops.append(
+                        {
+                            "target_id": rel_path if "/" in rel_path else "unknown",
+                            "phase": "orphan_delete",
+                            "error_code": "ORPHAN_DELETE_FAILED",
+                        }
+                    )
+
+        # 3. Detect bounded batch of DB records referencing missing or invalid artifacts
+        scan_limit = min(effective_batch * 5, 1000)
+        db_sample = EvidenceRepository.list_batch(db, limit=scan_limit, offset=0)
+        for rec in db_sample:
+            try:
+                safe_path = validate_relative_storage_path(
+                    rec.storage_path,
+                    test_run_id=rec.test_run_id,
+                    evidence_store=evidence_store,
+                )
+                evidence_store.verify_artifact(safe_path)
+            except (ValidationDomainError, EvidenceStorageError):
+                missing_artifact_ids.append(rec.evidence_id)
+
+        outcome = "partial" if failed_ops else "success"
+        log_audit_event(
+            "EVIDENCE_LIFECYCLE_CLEANUP",
+            actor_id=actor_id,
+            resource_type="evidence_lifecycle",
+            outcome=outcome,
+            metadata={
+                "dry_run": dry_run,
+                "retention_days": eff_days,
+                "batch_size": effective_batch,
+                "expired_candidates": len(expired_ids),
+                "deleted_evidence_count": len(deleted_ev_ids),
+                "orphaned_found": len(orphans_found),
+                "deleted_orphans_count": len(deleted_orphan_paths),
+                "missing_artifacts_count": len(missing_artifact_ids),
+                "active_runs_protected": len(protected_active_runs),
+                "failed_count": len(failed_ops),
+            },
+        )
+
+        return EvidenceLifecycleReport(
+            enabled=True,
+            dry_run=dry_run,
+            retention_days=eff_days,
+            cutoff_at=cutoff_at,
+            batch_size=effective_batch,
+            expired_candidates_count=len(expired_ids),
+            expired_evidence_ids=expired_ids,
+            deleted_evidence_count=len(deleted_ev_ids),
+            deleted_evidence_ids=deleted_ev_ids,
+            orphaned_artifacts_found=orphans_found,
+            deleted_orphans_count=len(deleted_orphan_paths),
+            deleted_orphan_paths=deleted_orphan_paths,
+            missing_artifact_evidence_ids=missing_artifact_ids,
+            active_runs_protected_count=len(protected_active_runs),
+            failed_operations=failed_ops,
         )

@@ -141,8 +141,37 @@ Register both engines in an `ExecutionManager([LocustExecutionEngine(), Playwrig
   - Content types are validated against a strict safe allowlist (`image/png`, `image/jpeg`, `application/json`, `text/plain`, `application/octet-stream`), DOM snapshots pass through defense-in-depth key/token sanitization (`_sanitize_dom_snapshot_bytes`), and responses carry server-generated `Content-Disposition: attachment; filename="..."`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
 - **Phase 3.8 Test Verification (`tests/test_evidence_api.py`)**: Verified listing, metadata retrieval, binary PNG download, sanitized DOM download, pagination/filtering, 401/403/404 ownership & non-leaking existence semantics, viewer policy, missing artifact `404`, path traversal/tampered path `422`, safe MIME fallback, and server-generated `Content-Disposition`.
 - **Remaining API Limitations**:
-  - `GET /api/v1/evidence/{evidence_id}/content` buffers the artifact payload from `LocalEvidenceStore.read_artifact()` before streaming; chunked streaming or pre-signed S3 URLs will be added with remote object storage integration.
-  - Evidence deletion, frontend evidence viewer, report-generation integration, and Celery task ingestion hooks remain out of scope.
+  - `GET /api/v1/evidence/{evidence_id}/content` buffers the artifact payload from `LocalEvidenceStore.read_artifact()` before streaming (`StreamingResponse`); chunked streaming or pre-signed S3 URLs will be added with remote object storage integration.
+  - Report-generation integration and Celery task ingestion hooks remain out of scope.
+
+---
+
+## 6. Evidence Lifecycle Management (Phase 3.9)
+
+### Deletion Consistency Strategy (`EvidenceService.delete_evidence`)
+Because local filesystem unlinks and PostgreSQL transactions cannot share a single ACID commit, `delete_evidence()` enforces **DB-first two-phase deletion**:
+1. Enforces `ensure_writer` (blocking `viewer` accounts) and run ownership via `TestRunService.get_run_or_403`.
+2. Blocks deletion if the parent `TestRun` is still active (`status in {"queued", "running"}` -> `ConflictError("TEST_RUN_ACTIVE")`).
+3. Validates `storage_path` strictly inside the run's root-contained folder (`run-<test_run_id>/`).
+4. **Phase 1 (PostgreSQL Commit First)**: Deletes the `evidence` row and commits (`db.commit()`). If PostgreSQL fails or is unavailable, `db.rollback()` runs and the artifact file on disk is **never deleted**.
+5. **Phase 2 (Storage Delete After Commit)**: Calls `EvidenceStore.delete_artifact()`. If the file was already absent, deletion finishes cleanly with no dangling DB row; if `OSError` / `EvidenceStorageError` prevents immediate unlinking, `EvidenceDeletionResult` sets `orphan_pending_cleanup=True` so subsequent reconciliation sweeps reclaim the unreferenced file cleanly.
+6. Emits an `EVIDENCE_DELETE` structured audit event without exposing filesystem paths.
+
+### Retention Configuration (`app/core/config.py`)
+- `evidence_retention_days` (`EVIDENCE_RETENTION_DAYS`, default `30`, range `0..3650`; `0` disables age-based expiry).
+- `evidence_cleanup_enabled` (`EVIDENCE_CLEANUP_ENABLED`, default `True`; setting `False` disables automatic retention & orphan cleanup).
+- `evidence_cleanup_batch_size` (`EVIDENCE_CLEANUP_BATCH_SIZE`, default `100`, bounded `1..1000` per cleanup pass).
+- Cutoff timestamps (`EvidenceService.calculate_retention_cutoff`) always evaluate in **UTC** against `coalesce(Evidence.captured_at, Evidence.created_at)`.
+
+### Cleanup & Reconciliation Flow (`EvidenceService.run_lifecycle_cleanup`)
+- **Active Run Protection**: Excludes `TestRun.status in ('queued', 'running')` from both expired DB deletion and orphan storage cleanup (`active_runs_protected_count`).
+- **Bounded Batch & Error Isolation**: Processes up to `batch_size` expired records and up to `batch_size` orphan artifacts per run; single-item DB or filesystem failures are recorded in `failed_operations` (using safe IDs/relative identifiers only) without halting the remaining batch.
+- **Reconciliation & Broken-Link Detection**: Scans immediate `run-<uuid>` subdirectories inside `LocalEvidenceStore` for unreferenced orphan files and inspects DB records via `verify_artifact()` to report `missing_artifact_evidence_ids`. Supports `dry_run=True` and emits `EVIDENCE_LIFECYCLE_CLEANUP` audit logs.
+
+### API Deletion & Background Task Behavior
+- **`DELETE /api/v1/evidence/{evidence_id}`** (`app/api/v1/evidence.py`): Requires authentication and writer permissions (`viewer` gets `403 INSUFFICIENT_PERMISSIONS`), translates unrelated-project `FORBIDDEN_PROJECT_ACCESS` into `404 EVIDENCE_NOT_FOUND` (no existence leakage), supports `Idempotency-Key` replays, and returns `ApiResponse[EvidenceDeleteOut]`.
+- **Celery Cleanup Task (`testpilot.cleanup_evidence` in `app/workers/tasks.py`)**: Executes `run_lifecycle_cleanup()` asynchronously outside HTTP handlers, enforces single-flight concurrency via `CacheBackend.acquire_lock("lock:evidence_cleanup")` / `release_lock`, supports `dry_run`, logs structured task summaries, and configures bounded retries (`max_retries=2`, `default_retry_delay=30`) on transient DB/IO failures.
+- **Scheduling Gap & Remaining Limitations**: Periodic scheduling (e.g., Celery Beat crontab entry) is intentionally left to deployment configuration rather than introducing a separate in-process scheduler daemon. Frontend evidence UI, S3 object storage, and report-generation integration remain out of scope.
 
 
 

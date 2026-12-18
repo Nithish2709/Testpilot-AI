@@ -178,3 +178,11 @@ class EvidenceOut(BaseModel):
     captured_at: Optional[datetime] = None
     evidence_metadata: Optional[Dict[str, Any]] = None
     created_at: datetime
+
+
+class EvidenceDeleteOut(BaseModel):
+    evidence_id: uuid.UUID
+    deleted: bool
+    artifact_deleted: bool
+    artifact_existed: bool
+    orphan_pending_cleanup: bool = False

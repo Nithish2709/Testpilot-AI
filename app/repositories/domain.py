@@ -1,9 +1,9 @@
 """Domain repositories enforcing parameterized SQLAlchemy 2.x queries."""
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import uuid
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.models import (
     AgentExecution,
@@ -611,6 +611,56 @@ class EvidenceRepository:
             sort_by=sort_by,
             sort_order=sort_order,
         )
+
+    @staticmethod
+    def delete_by_id(db: Session, evidence_id: uuid.UUID) -> bool:
+        rec = db.get(Evidence, evidence_id)
+        if rec is None:
+            return False
+        db.delete(rec)
+        db.flush()
+        return True
+
+    @staticmethod
+    def list_expired_eligible(
+        db: Session,
+        *,
+        cutoff_at: datetime,
+        limit: int = 100,
+    ) -> List[Evidence]:
+        """Return bounded expired Evidence rows whose parent TestRun is not queued or running."""
+        effective_ts = func.coalesce(Evidence.captured_at, Evidence.created_at)
+        stmt = (
+            select(Evidence)
+            .join(TestRun, TestRun.test_run_id == Evidence.test_run_id)
+            .where(TestRun.status.notin_(("queued", "running")))
+            .where(effective_ts <= cutoff_at)
+            .order_by(effective_ts.asc(), Evidence.evidence_id.asc())
+            .limit(max(1, int(limit)))
+        )
+        return list(db.execute(stmt).scalars().all())
+
+    @staticmethod
+    def list_batch(db: Session, *, limit: int = 500, offset: int = 0) -> List[Evidence]:
+        stmt = (
+            select(Evidence)
+            .order_by(Evidence.created_at.asc(), Evidence.evidence_id.asc())
+            .offset(max(0, int(offset)))
+            .limit(max(1, int(limit)))
+        )
+        return list(db.execute(stmt).scalars().all())
+
+    @staticmethod
+    def list_active_run_ids(db: Session) -> Set[uuid.UUID]:
+        stmt = select(TestRun.test_run_id).where(TestRun.status.in_(("queued", "running")))
+        return set(db.execute(stmt).scalars().all())
+
+    @staticmethod
+    def get_run_statuses(db: Session, run_ids: Sequence[uuid.UUID]) -> Dict[uuid.UUID, str]:
+        if not run_ids:
+            return {}
+        stmt = select(TestRun.test_run_id, TestRun.status).where(TestRun.test_run_id.in_(list(run_ids)))
+        return {row[0]: row[1] for row in db.execute(stmt).all()}
 
 
 class ReportRepository:

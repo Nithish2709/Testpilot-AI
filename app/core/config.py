@@ -47,6 +47,9 @@ class Settings(BaseSettings):
     rate_limit_window_seconds: int = 60
     ssrf_allow_private_in_tests: bool = False
     evidence_root_dir: Optional[str] = None
+    evidence_retention_days: int = Field(default=30, ge=0, le=3650)
+    evidence_cleanup_enabled: bool = True
+    evidence_cleanup_batch_size: int = Field(default=100, ge=1, le=1000)
 
     # Redis & Celery
     redis_url: str = "redis://localhost:6379/0"

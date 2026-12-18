@@ -4,11 +4,14 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 import uuid
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from app.ai.langgraph_pipeline import build_planning_graph, build_reporting_graph
-from app.core.cache import job_store
+from app.core.cache import get_cache_backend, job_store
+from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.session import get_session_factory
+from app.execution.evidence_store import DEFAULT_EVIDENCE_ROOT_DIR, LocalEvidenceStore
 from app.models import AgentExecution, Report, Requirement, TestRun
 from app.repositories.domain import ReportRepository, RequirementRepository
 from app.workers.celery_app import celery_app
@@ -236,3 +239,113 @@ def generate_report_task(
             logger.error("report_task_failed", job_id=job_id, error=type(exc).__name__)
             _update_job(job_id, "report_generation", "failed", resource_id=test_run_id, error="Report generation failed.")
             return {"status": "failed"}
+
+
+@celery_app.task(name="testpilot.cleanup_evidence", bind=True, max_retries=2, default_retry_delay=30)
+def cleanup_evidence_task(
+    self,
+    job_id: Optional[str] = None,
+    retention_days: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    dry_run: bool = False,
+    enabled: Optional[bool] = None,
+    evidence_root_dir: Optional[str] = None,
+    session_override: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Bounded Celery background task executing evidence retention and orphan reconciliation."""
+    settings = get_settings()
+    cache = get_cache_backend()
+    lock_key = "lock:evidence_cleanup"
+    lock_ttl = max(60, int(settings.celery_task_time_limit))
+    lock_token = cache.acquire_lock(lock_key, ttl_seconds=lock_ttl)
+
+    if lock_token is None:
+        logger.info("evidence_cleanup_skipped_concurrent", job_id=job_id)
+        if job_id:
+            _update_job(job_id, "evidence_cleanup", "skipped", result={"reason": "concurrent_cleanup_in_progress"})
+        return {"status": "skipped", "reason": "concurrent_cleanup_in_progress"}
+
+    if job_id:
+        _update_job(job_id, "evidence_cleanup", "running")
+
+    logger.info(
+        "evidence_cleanup_started",
+        job_id=job_id,
+        dry_run=dry_run,
+        retention_days=retention_days if retention_days is not None else settings.evidence_retention_days,
+        batch_size=batch_size if batch_size is not None else settings.evidence_cleanup_batch_size,
+    )
+
+    store = LocalEvidenceStore(
+        root_dir=evidence_root_dir or settings.evidence_root_dir or DEFAULT_EVIDENCE_ROOT_DIR
+    )
+
+    def _run_cleanup(db: Session) -> Dict[str, Any]:
+        from app.services.evidence_service import EvidenceService
+
+        report = EvidenceService.run_lifecycle_cleanup(
+            db,
+            evidence_store=store,
+            retention_days=retention_days,
+            batch_size=batch_size,
+            dry_run=dry_run,
+            enabled=enabled,
+            actor_id="celery:cleanup_evidence",
+        )
+        summary = {
+            "status": "skipped" if not report.enabled else "completed",
+            "skipped_reason": report.skipped_reason,
+            "enabled": report.enabled,
+            "dry_run": report.dry_run,
+            "retention_days": report.retention_days,
+            "batch_size": report.batch_size,
+            "expired_candidates_count": report.expired_candidates_count,
+            "deleted_evidence_count": report.deleted_evidence_count,
+            "orphaned_artifacts_count": len(report.orphaned_artifacts_found),
+            "deleted_orphans_count": report.deleted_orphans_count,
+            "missing_artifacts_count": len(report.missing_artifact_evidence_ids),
+            "active_runs_protected_count": report.active_runs_protected_count,
+            "failed_count": len(report.failed_operations),
+        }
+        return summary
+
+    try:
+        if session_override is not None:
+            summary = _run_cleanup(session_override)
+        else:
+            factory = get_session_factory()
+            with factory() as db:
+                try:
+                    summary = _run_cleanup(db)
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
+
+        logger.info("evidence_cleanup_finished", job_id=job_id, **summary)
+        if job_id:
+            _update_job(job_id, "evidence_cleanup", summary["status"], result=summary)
+        return summary
+    except (SQLAlchemyError, OSError) as exc:
+        logger.warning(
+            "evidence_cleanup_transient_error",
+            job_id=job_id,
+            error_type=type(exc).__name__,
+            retries=getattr(self.request, "retries", 0),
+        )
+        cache.release_lock(lock_key, lock_token)
+        lock_token = None
+        retries = getattr(self.request, "retries", 0)
+        if retries < self.max_retries and session_override is None:
+            raise self.retry(exc=exc, countdown=30)
+        if job_id:
+            _update_job(job_id, "evidence_cleanup", "failed", error="Evidence cleanup failed.")
+        return {"status": "failed", "error_type": type(exc).__name__}
+    except Exception as exc:
+        logger.error("evidence_cleanup_failed", job_id=job_id, error_type=type(exc).__name__)
+        if job_id:
+            _update_job(job_id, "evidence_cleanup", "failed", error="Evidence cleanup failed.")
+        return {"status": "failed", "error_type": type(exc).__name__}
+    finally:
+        if lock_token is not None:
+            cache.release_lock(lock_key, lock_token)

@@ -4,20 +4,23 @@ import json
 import re
 from typing import Literal, Optional
 import uuid
-from fastapi import APIRouter, Depends, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, Query, status
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from app.api.deps import (
+    check_idempotent_replay,
     enforce_rate_limit,
     get_current_user,
     get_db_session,
     get_evidence_store,
+    get_idempotency_key,
+    store_idempotent_result,
 )
 from app.core.exceptions import AuthorizationError, NotFoundError
 from app.execution.evidence_store import EvidenceStore
 from app.models import User
 from app.schemas.common import ApiResponse, PaginatedData, PaginationMeta
-from app.schemas.execution_reports import EvidenceOut
+from app.schemas.execution_reports import EvidenceDeleteOut, EvidenceOut
 from app.services.evidence_service import EvidenceService, sanitize_evidence_metadata
 
 router = APIRouter(tags=["Evidence"], dependencies=[Depends(enforce_rate_limit)])
@@ -171,3 +174,47 @@ def download_evidence_content(
             "Cache-Control": "no-store",
         },
     )
+
+
+@router.delete(
+    "/evidence/{evidence_id}",
+    response_model=ApiResponse[EvidenceDeleteOut],
+    summary="Safely delete an evidence metadata record and its stored artifact",
+)
+def delete_evidence(
+    evidence_id: uuid.UUID,
+    db: Session = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+    evidence_store: EvidenceStore = Depends(get_evidence_store),
+    idem_key: Optional[str] = Depends(get_idempotency_key),
+):
+    scope = f"{current_user.user_id}:DELETE:/evidence/{evidence_id}"
+    cached = check_idempotent_replay(scope, idem_key)
+    if cached:
+        return JSONResponse(status_code=cached["status_code"], content=cached["body"])
+
+    try:
+        res = EvidenceService.delete_evidence(
+            db,
+            evidence_id=evidence_id,
+            evidence_store=evidence_store,
+            current_user=current_user,
+        )
+    except AuthorizationError as exc:
+        if exc.code == "FORBIDDEN_PROJECT_ACCESS":
+            raise NotFoundError(
+                code="EVIDENCE_NOT_FOUND",
+                message="The requested evidence record does not exist.",
+            ) from exc
+        raise
+
+    out = EvidenceDeleteOut(
+        evidence_id=res.evidence_id,
+        deleted=res.deleted,
+        artifact_deleted=res.artifact_deleted,
+        artifact_existed=res.artifact_existed,
+        orphan_pending_cleanup=res.orphan_pending_cleanup,
+    )
+    resp = ApiResponse(message="Evidence deleted successfully", data=out)
+    store_idempotent_result(scope, idem_key, status.HTTP_200_OK, resp.model_dump(mode="json"))
+    return resp

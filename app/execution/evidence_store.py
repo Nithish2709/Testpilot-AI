@@ -80,6 +80,10 @@ class EvidenceStore(ABC):
     def delete_artifact(self, storage_path: str) -> bool:
         """Safely delete an artifact by relative storage_path. Returns True if deleted."""
 
+    def list_run_ids(self) -> List[uuid.UUID]:
+        """Return valid run UUIDs currently present under the storage backend root."""
+        return []
+
 
 class LocalEvidenceStore(EvidenceStore):
     """Filesystem-backed EvidenceStore scoped strictly inside root_dir."""
@@ -244,3 +248,21 @@ class LocalEvidenceStore(EvidenceStore):
             raise EvidencePathError("Refusing to delete non-file evidence entry.")
         resolved.unlink(missing_ok=True)
         return True
+
+    def list_run_ids(self) -> List[uuid.UUID]:
+        """Return sorted valid test_run_ids having isolated run-<uuid> subdirectories."""
+        if not self._root_dir.is_dir():
+            return []
+        run_ids: List[uuid.UUID] = []
+        for entry in sorted(self._root_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir() or not entry.name.startswith("run-"):
+                continue
+            resolved_dir = entry.resolve()
+            if not resolved_dir.is_relative_to(self._root_dir) or resolved_dir == self._root_dir:
+                continue
+            raw_uuid = entry.name[len("run-"):]
+            try:
+                run_ids.append(uuid.UUID(raw_uuid))
+            except (ValueError, TypeError):
+                continue
+        return run_ids

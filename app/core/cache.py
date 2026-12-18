@@ -89,6 +89,41 @@ class CacheBackend:
         with self._lock:
             self._memory.pop(key, None)
 
+    def acquire_lock(self, key: str, ttl_seconds: int = 300) -> Optional[str]:
+        """Acquire a short-lived exclusive lock token (Redis NX EX or in-memory fallback)."""
+        token = f"{time.time():.6f}:{id(self)}"
+        client = self._get_redis()
+        if client is not None:
+            try:
+                acquired = client.set(key, token, nx=True, ex=max(1, int(ttl_seconds)))
+                return token if acquired else None
+            except Exception:
+                self._redis_available = False
+
+        now = time.time()
+        with self._lock:
+            self._purge_expired(key)
+            if key in self._memory:
+                return None
+            self._memory[key] = (token, now + max(1, int(ttl_seconds)))
+            return token
+
+    def release_lock(self, key: str, token: str) -> None:
+        """Release lock only if held by the matching token."""
+        client = self._get_redis()
+        if client is not None:
+            try:
+                if client.get(key) == token:
+                    client.delete(key)
+                return
+            except Exception:
+                self._redis_available = False
+
+        with self._lock:
+            item = self._memory.get(key)
+            if item and item[0] == token:
+                self._memory.pop(key, None)
+
     def incr_with_window(self, key: str, window_seconds: int) -> Tuple[int, int]:
         """Atomically increment a counter within a fixed window. Returns (count, ttl_remaining)."""
         client = self._get_redis()
