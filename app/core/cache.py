@@ -1,5 +1,6 @@
 """Shared Redis-backed cache, rate limiter, token blocklist, idempotency, and job store."""
 
+from datetime import datetime, timezone
 import json
 import threading
 import time
@@ -216,6 +217,107 @@ class CacheBackend:
                 self._memory.pop(key, None)
                 return True
             return False
+
+    # ------------------------------------------------------------------
+    # Cross-process cancellation signals (scoped by test_run_id/execution_id)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _cancel_signal_key(test_run_id: str) -> str:
+        return f"cancel:test_run:{test_run_id}"
+
+    def request_cancellation(
+        self,
+        test_run_id: str,
+        *,
+        execution_id: Optional[str] = None,
+        actor_id: str = "system",
+        ttl_seconds: int = 3600,
+        require_distributed: bool = False,
+    ) -> bool:
+        """
+        Publish a bounded-TTL cross-process cancellation signal for test_run_id.
+
+        Returns True when stored in live Redis (distributed delivery confirmed), False when
+        stored only in process-local fallback memory. Raises RuntimeError if
+        require_distributed=True and Redis is unavailable.
+        """
+        key = self._cancel_signal_key(str(test_run_id))
+        ttl = max(1, int(ttl_seconds))
+        payload = json.dumps(
+            {
+                "test_run_id": str(test_run_id),
+                "execution_id": str(execution_id) if execution_id else None,
+                "actor_id": str(actor_id),
+                "requested_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        client = self._get_redis()
+        if client is not None:
+            try:
+                client.set(key, payload, ex=ttl)
+                return True
+            except Exception as exc:
+                self._mark_redis_unavailable()
+                if require_distributed:
+                    raise RuntimeError("Distributed Redis unavailable; remote cancellation signal not sent.") from exc
+        elif require_distributed:
+            raise RuntimeError("Distributed Redis unavailable; remote cancellation signal not sent.")
+
+        with self._lock:
+            self._memory[key] = (payload, time.time() + ttl)
+        return False
+
+    def get_cancellation_signal(self, test_run_id: str) -> Optional[Dict[str, Any]]:
+        """Return the active cancellation signal payload for test_run_id, or None."""
+        raw = self.get(self._cancel_signal_key(str(test_run_id)))
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except (ValueError, TypeError):
+            return None
+
+    def is_cancellation_requested(
+        self,
+        test_run_id: str,
+        *,
+        execution_id: Optional[str] = None,
+    ) -> bool:
+        """
+        Return True if a matching cancellation signal exists.
+
+        Signals scoped to a different execution_id are ignored so stale signals never cancel
+        a subsequent execution.
+        """
+        signal = self.get_cancellation_signal(test_run_id)
+        if signal is None:
+            return False
+        sig_exec = signal.get("execution_id")
+        if sig_exec and execution_id and str(sig_exec) != str(execution_id):
+            return False
+        return True
+
+    def clear_cancellation_signal(
+        self,
+        test_run_id: str,
+        *,
+        execution_id: Optional[str] = None,
+    ) -> bool:
+        """Clear a cancellation signal only if it matches execution_id (when provided)."""
+        key = self._cancel_signal_key(str(test_run_id))
+        if execution_id is None:
+            self.delete(key)
+            return True
+        signal = self.get_cancellation_signal(test_run_id)
+        if signal is None:
+            return False
+        sig_exec = signal.get("execution_id")
+        if sig_exec and str(sig_exec) != str(execution_id):
+            return False
+        self.delete(key)
+        return True
 
     def incr_with_window(self, key: str, window_seconds: int) -> Tuple[int, int]:
         """Atomically increment a counter within a fixed window. Returns (count, ttl_remaining)."""

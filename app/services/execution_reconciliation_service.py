@@ -28,6 +28,7 @@ InconsistencyKind = Literal[
     "job_queued_never_submitted",
     "celery_task_failed",
     "stale_execution_lock",
+    "stale_cancel_signal",
     "abandoned_running_run",
     "results_persisted_job_stale",
 ]
@@ -204,6 +205,24 @@ class ExecutionReconciliationService:
                     summary="Execution lock remains set after TestRun reached a terminal state.",
                     error_category="stale_lock",
                     diagnostics={"run_status": run_status},
+                )
+            )
+
+        # 1b. Stale cancellation signal left behind after TestRun reached a terminal state
+        cancel_signal = self._cache.get_cancellation_signal(str(run.test_run_id))
+        if (
+            cancel_signal is not None
+            and run_status in _TERMINAL_RUN_STATUSES
+            and lock_owner is None
+            and not lingering_active
+        ):
+            issues.append(
+                ReconciliationIssue(
+                    kind="stale_cancel_signal",
+                    safe_to_repair=True,
+                    summary="Cancellation signal remains set after TestRun reached a terminal state.",
+                    error_category="stale_cancel_signal",
+                    diagnostics={"run_status": run_status, "execution_id": cancel_signal.get("execution_id")},
                 )
             )
 
@@ -469,6 +488,11 @@ class ExecutionReconciliationService:
                 released = self._cache.release_lock(lock_key, lock_owner)
                 if released:
                     repairs.append("released_stale_lock")
+
+            elif issue.kind == "stale_cancel_signal":
+                sig_exec = issue.diagnostics.get("execution_id")
+                if self._cache.clear_cancellation_signal(run_id_str, execution_id=sig_exec):
+                    repairs.append("cleared_stale_cancel_signal")
 
             elif issue.kind == "run_cancelled_job_active":
                 if active_job_id:

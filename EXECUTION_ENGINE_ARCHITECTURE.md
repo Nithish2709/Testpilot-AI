@@ -306,5 +306,27 @@ Because local filesystem unlinks and PostgreSQL transactions cannot share a sing
 - Production and staging deployments must configure shared Redis (`REDIS_URL`, `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND`) and disable `CELERY_TASK_ALWAYS_EAGER=false`.
 - Cross-process cancellation of an active engine subprocess running in a different worker relies on PostgreSQL `TestRun.status = 'cancelled'` guards; direct remote subprocess termination requires worker-side polling/control commands in a future deployment hardening pass.
 
+---
+
+## 13. Cross-Process Cancellation and Worker Control (Phase 4.7)
+
+### Shared Cancellation Signal (`app/core/cache.py`)
+- Keys use `cancel:test_run:<test_run_id>` with bounded TTL (`ttl_seconds=3600` default) and JSON payload (`test_run_id`, optional `execution_id`, `actor_id`, `requested_at`).
+- `request_cancellation(..., require_distributed=False)` returns `True` only when written to live Redis (`False` on in-memory fallback) and raises `RuntimeError` when `require_distributed=True` and Redis is unreachable — never silently claiming remote cancellation succeeded.
+- `is_cancellation_requested()` and `clear_cancellation_signal()` ignore signals scoped to a different `execution_id`, preventing stale signals from cancelling or clearing newer executions.
+
+### Worker Cancellation Watcher (`app/services/execution_orchestration_service.py`)
+- During active engine execution, `ExecutionOrchestrationService` runs a lightweight daemon watcher thread (`cancel-watch-<id>`) polling `cache.is_cancellation_requested(run_id, execution_id=...)` every `cancel_poll_interval_seconds` (default `0.5s`, bounded `>= 0.05s`) with zero PostgreSQL queries per tick.
+- When cancellation is observed, the watcher immediately invokes `self._execution_manager.cancel(test_run_id, engine_types=required_engines)`, delegating to `LocustExecutionEngine` and `PlaywrightExecutionEngine` bounded graceful-termination paths.
+- On completion/failure/timeout/cancellation, the watcher stops cleanly (`stop_event.set(); join(timeout=1.0)`) and clears the signal scoped to `execution_id` (only when no lingering worker remains).
+- `cancel_test_run()` persists `TestRun.status = "cancelled"` FIRST, publishes the shared signal, records `signal_redis_backed` accurately in `CancellationOutcome` and audit logs, and remains idempotent.
+
+### Reconciliation Cleanup (`app/services/execution_reconciliation_service.py`)
+- `ExecutionReconciliationService` detects `stale_cancel_signal` when a cancellation signal remains on a terminal `TestRun` with no active lock or lingering worker, clearing it cleanly while preserving terminal status and persisted `TestResult` rows.
+
+### Verified vs. Unverified Status
+- **Verified**: Signal TTL scoping, stale `execution_id` isolation, fail-closed `require_distributed=True`, watcher cancellation forwarding to Locust & Playwright engines, idempotent cancellation, honest `signal_redis_backed` reporting, and reconciliation cleanup (`tests/test_cross_process_cancellation.py`).
+- **Not Verified (Explicitly Skipped)**: Live Redis cross-process signal visibility (`test_real_redis_cross_process_cancellation_signal`) requires a running Redis server, which is offline in this environment.
+
 
 

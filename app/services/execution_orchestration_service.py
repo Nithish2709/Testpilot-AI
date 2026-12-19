@@ -89,6 +89,7 @@ class CancellationOutcome:
     run_status: str
     engine_cancel_results: Dict[EngineType, bool]
     already_cancelled: bool = False
+    signal_redis_backed: bool = False
 
 
 def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -141,10 +142,61 @@ class ExecutionOrchestrationService:
     Cancellation/Stale Check -> ResultProcessingService Persistence -> OrchestrationOutcome.
     """
 
-    def __init__(self, execution_manager: ExecutionManager) -> None:
+    def __init__(
+        self,
+        execution_manager: ExecutionManager,
+        *,
+        cancel_poll_interval_seconds: float = 0.5,
+    ) -> None:
         self._execution_manager = execution_manager
+        self._cancel_poll_interval_seconds = max(0.05, float(cancel_poll_interval_seconds))
         self._state_lock = threading.Lock()
         self._lingering_futures: Dict[uuid.UUID, concurrent.futures.Future] = {}
+
+    def _start_cancellation_watcher(
+        self,
+        *,
+        cache: Any,
+        test_run_id: uuid.UUID,
+        execution_id: str,
+        required_engines: List[EngineType],
+        stop_event: threading.Event,
+    ) -> threading.Thread:
+        """
+        Start a bounded-interval daemon thread observing shared cancellation signals.
+
+        Forwards cancellation directly to the local ExecutionManager so active Locust/Playwright
+        subprocesses terminate within their bounded grace period.
+        """
+        run_id_str = str(test_run_id)
+        interval = self._cancel_poll_interval_seconds
+
+        def _watch() -> None:
+            while not stop_event.wait(timeout=interval):
+                try:
+                    if cache.is_cancellation_requested(run_id_str, execution_id=execution_id):
+                        logger.info(
+                            "orchestration_remote_cancel_observed",
+                            test_run_id=run_id_str,
+                            execution_id=execution_id,
+                            engines=[e.value for e in required_engines],
+                        )
+                        self._execution_manager.cancel(test_run_id, engine_types=required_engines)
+                        return
+                except Exception as exc:
+                    logger.warning(
+                        "orchestration_cancel_watch_error",
+                        test_run_id=run_id_str,
+                        error_type=type(exc).__name__,
+                    )
+
+        thread = threading.Thread(
+            target=_watch,
+            name=f"cancel-watch-{run_id_str[:8]}",
+            daemon=True,
+        )
+        thread.start()
+        return thread
 
     @property
     def execution_manager(self) -> ExecutionManager:
@@ -517,61 +569,76 @@ class ExecutionOrchestrationService:
                 task_count=len(request.tasks),
             )
 
-            # 7. Execute engines (with optional bounded orchestration timeout & verified cleanup)
-            if execution_timeout_seconds is not None and execution_timeout_seconds > 0:
-                grace_seconds = max(0.0, float(timeout_cleanup_grace_seconds))
-                pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-                future = pool.submit(self._execution_manager.execute, request)
-                try:
-                    exec_result = future.result(timeout=float(execution_timeout_seconds))
-                except concurrent.futures.TimeoutError as exc:
-                    cancel_results = self._execution_manager.cancel(test_run_id, engine_types=required_engines)
-                    logger.warning(
-                        "orchestration_timeout_cancel_requested",
-                        test_run_id=str(test_run_id),
-                        execution_id=execution_id,
-                        timeout_seconds=float(execution_timeout_seconds),
-                        cleanup_grace_seconds=grace_seconds,
-                        cancel_results={k.value: v for k, v in cancel_results.items()},
-                    )
-                    worker_cleaned_up = self._await_future_cleanup(future, grace_seconds)
-                    if not worker_cleaned_up:
-                        self._track_lingering_timeout_future(
-                            test_run_id=test_run_id,
+            # 7. Execute engines with cross-process cancellation watcher + optional bounded timeout
+            cancel_stop_event = threading.Event()
+            cancel_watcher = self._start_cancellation_watcher(
+                cache=cache,
+                test_run_id=test_run_id,
+                execution_id=execution_id,
+                required_engines=required_engines,
+                stop_event=cancel_stop_event,
+            )
+            try:
+                if execution_timeout_seconds is not None and execution_timeout_seconds > 0:
+                    grace_seconds = max(0.0, float(timeout_cleanup_grace_seconds))
+                    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                    future = pool.submit(self._execution_manager.execute, request)
+                    try:
+                        exec_result = future.result(timeout=float(execution_timeout_seconds))
+                    except concurrent.futures.TimeoutError as exc:
+                        cancel_results = self._execution_manager.cancel(test_run_id, engine_types=required_engines)
+                        logger.warning(
+                            "orchestration_timeout_cancel_requested",
+                            test_run_id=str(test_run_id),
                             execution_id=execution_id,
-                            future=future,
-                            lock_key=lock_key,
-                            lock_token=lock_token,
+                            timeout_seconds=float(execution_timeout_seconds),
+                            cleanup_grace_seconds=grace_seconds,
+                            cancel_results={k.value: v for k, v in cancel_results.items()},
                         )
-                        lock_token = None  # Released when lingering thread exits
-                        pool.shutdown(wait=False, cancel_futures=True)
-                        log_audit_event(
-                            "TEST_RUN_TIMEOUT_CLEANUP_PENDING",
-                            actor_id=str(current_user.user_id) if current_user else "system",
-                            resource_type="test_run",
-                            resource_id=str(test_run_id),
-                            outcome="partial",
-                            metadata={
-                                "execution_id": execution_id,
-                                "timeout_seconds": float(execution_timeout_seconds),
-                                "worker_cleaned_up": False,
-                            },
-                        )
-                        raise EngineExecutionFailedError(
-                            f"Execution orchestration exceeded timeout of {execution_timeout_seconds}s; "
-                            f"worker did not terminate within {grace_seconds}s cleanup grace period.",
-                            error_code="EXECUTION_TIMEOUT_CLEANUP_PENDING",
-                        ) from exc
+                        worker_cleaned_up = self._await_future_cleanup(future, grace_seconds)
+                        if not worker_cleaned_up:
+                            self._track_lingering_timeout_future(
+                                test_run_id=test_run_id,
+                                execution_id=execution_id,
+                                future=future,
+                                lock_key=lock_key,
+                                lock_token=lock_token,
+                            )
+                            lock_token = None  # Released when lingering thread exits
+                            pool.shutdown(wait=False, cancel_futures=True)
+                            log_audit_event(
+                                "TEST_RUN_TIMEOUT_CLEANUP_PENDING",
+                                actor_id=str(current_user.user_id) if current_user else "system",
+                                resource_type="test_run",
+                                resource_id=str(test_run_id),
+                                outcome="partial",
+                                metadata={
+                                    "execution_id": execution_id,
+                                    "timeout_seconds": float(execution_timeout_seconds),
+                                    "worker_cleaned_up": False,
+                                },
+                            )
+                            raise EngineExecutionFailedError(
+                                f"Execution orchestration exceeded timeout of {execution_timeout_seconds}s; "
+                                f"worker did not terminate within {grace_seconds}s cleanup grace period.",
+                                error_code="EXECUTION_TIMEOUT_CLEANUP_PENDING",
+                            ) from exc
 
-                    pool.shutdown(wait=False)
-                    raise EngineExecutionFailedError(
-                        f"Execution orchestration exceeded timeout of {execution_timeout_seconds}s.",
-                        error_code="EXECUTION_TIMEOUT",
-                    ) from exc
+                        pool.shutdown(wait=False)
+                        raise EngineExecutionFailedError(
+                            f"Execution orchestration exceeded timeout of {execution_timeout_seconds}s.",
+                            error_code="EXECUTION_TIMEOUT",
+                        ) from exc
+                    else:
+                        pool.shutdown(wait=False)
                 else:
-                    pool.shutdown(wait=False)
-            else:
-                exec_result = self._execution_manager.execute(request)
+                    exec_result = self._execution_manager.execute(request)
+            finally:
+                cancel_stop_event.set()
+                cancel_watcher.join(timeout=1.0)
+                if lock_token is not None:
+                    # Only clear cancellation signal scoped to this execution_id when no lingering worker remains
+                    cache.clear_cancellation_signal(str(test_run_id), execution_id=execution_id)
 
             # 8. Stale-result check: never overwrite a run cancelled by another process while engines executed
             db.expire_all()
@@ -722,10 +789,13 @@ class ExecutionOrchestrationService:
         test_run_id: uuid.UUID,
         current_user: Optional[User] = None,
         engine_types: Optional[List[EngineType]] = None,
+        execution_id: Optional[str] = None,
         correlation_id: Optional[str] = None,
+        require_distributed_signal: bool = False,
     ) -> CancellationOutcome:
         """
-        Mark a queued/running TestRun as 'cancelled' FIRST, then forward cancellation to engines.
+        Mark a queued/running TestRun as 'cancelled' FIRST, publish a bounded shared cancellation
+        signal for remote workers, then forward cancellation to local engines.
 
         Persisting 'cancelled' prior to signalling workers guarantees concurrent completion checks
         discard stale non-cancelled results.
@@ -754,6 +824,15 @@ class ExecutionOrchestrationService:
                 db.commit()
                 db.refresh(run)
 
+            actor_id = str(current_user.user_id) if current_user else "system"
+            signal_redis_backed = get_cache_backend().request_cancellation(
+                str(test_run_id),
+                execution_id=execution_id,
+                actor_id=actor_id,
+                ttl_seconds=3600,
+                require_distributed=require_distributed_signal,
+            )
+
             engine_cancel_results = self._execution_manager.cancel(
                 test_run_id,
                 engine_types=engine_types,
@@ -763,15 +842,17 @@ class ExecutionOrchestrationService:
                 "orchestration_cancelled",
                 test_run_id=str(test_run_id),
                 already_cancelled=already_cancelled,
+                signal_redis_backed=signal_redis_backed,
                 engine_cancel_results={k.value: v for k, v in engine_cancel_results.items()},
             )
             log_audit_event(
                 "TEST_RUN_CANCEL",
-                actor_id=str(current_user.user_id) if current_user else "system",
+                actor_id=actor_id,
                 resource_type="test_run",
                 resource_id=str(test_run_id),
                 metadata={
                     "already_cancelled": already_cancelled,
+                    "signal_redis_backed": signal_redis_backed,
                     "engines_notified": [k.value for k in engine_cancel_results],
                 },
             )
@@ -782,6 +863,7 @@ class ExecutionOrchestrationService:
                 run_status=run.status,
                 engine_cancel_results=engine_cancel_results,
                 already_cancelled=already_cancelled,
+                signal_redis_backed=signal_redis_backed,
             )
         finally:
             correlation_id_ctx.reset(corr_token)
