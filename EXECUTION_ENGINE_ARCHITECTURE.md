@@ -261,7 +261,28 @@ Because local filesystem unlinks and PostgreSQL transactions cannot share a sing
 
 ### Maintenance Interface & Known Limitations
 - Supports `reconcile_test_run(...)` and bounded `reconcile_batch(..., limit=50, dry_run=False)` with per-record exception isolation and structured `ReconciliationSummary` counts (`inspected`, `repaired`, `skipped`, `failed`, `manual_investigation`).
-- **Known Limitations**: Celery Beat scheduling is intentionally not configured in Phase 4.4. Cross-node crash recovery guarantees depend on shared Redis backing and live Celery result-backend inspection; in-memory fallback only covers single-process execution.
+- **Known Limitations**: Celery Beat scheduling is intentionally not configured in Phase 4.4. Cross-node crash recovery guarantees depend on shared Redis backing and live Celery result-backend inspection; the in-memory fallback only covers single-process execution.
+
+---
+
+## 11. Distributed Execution Coordination & Integration Verification (Phase 4.5)
+
+### Shared-State Boundaries
+- **PostgreSQL (Authoritative Source of Truth)**: `TestRun.status`, `TestResult`, `PerformanceMetric`, `Evidence` metadata, and atomic conditional transitions.
+- **Redis (`CacheBackend` / `JobStore`)**: Cross-process execution locks (`lock:test_run_exec:<test_run_id>`), active-job claims (`active_job:test_run:<test_run_id>`), and `JobStore` status records. Falls back to process-local memory only when `require_distributed=False`.
+- **Process-Local State**: `ExecutionOrchestrationService._lingering_futures` and engine subprocess registries (`LocustExecutionEngine`, `PlaywrightExecutionEngine`) track handles local to the worker process that spawned them.
+
+### Hardened Coordination Guarantees
+- **Atomic Redis Reconnection & Fail-Closed Option (`app/core/cache.py`)**: `CacheBackend` now retries Redis after a bounded cooldown (`reconnect_interval_seconds=5.0`) instead of latching disconnected permanently. `acquire_lock(..., require_distributed=True)` fails closed (`RuntimeError`) when Redis is unreachable instead of silently falling back to process-local memory.
+- **Atomic Duplicate-Dispatch Claim (`app/workers/dispatcher.py`)**: `enqueue_async_job(..., prevent_duplicate_active=True)` uses `JobStore.claim_active_job()` (`SET NX EX` on Redis; lock-guarded check-and-set in memory) to prevent concurrent check-then-set dispatch races.
+- **Cross-Process DB Exclusivity (`app/services/execution_orchestration_service.py`, `app/services/execution_reconciliation_service.py`)**:
+  - `queued -> running` uses an atomic conditional `UPDATE test_runs SET status='running' WHERE test_run_id=:id AND status='queued'`. Even if a Redis lock expires while a worker is still active, a second process cannot start duplicate execution.
+  - `_mark_run_failed_if_active()` and `ExecutionReconciliationService._mark_run_failed()` use atomic conditional `UPDATE ... WHERE status IN ('queued', 'running')`, and `orchestrate_test_run()` calls `db.expire_all()` before checking cancellation so stale workers cannot overwrite a `cancelled` or `completed` run.
+
+### Verification Status & Honest Limitations
+- **Verified in Unit / Concurrency Tests** (`tests/test_distributed_coordination.py`): fail-closed Redis locking, reconnect cooldown, concurrent `claim_active_job()` duplicate-dispatch race (6 threads, exactly 1 wins), and reconciliation preservation of `cancelled`/`completed` runs.
+- **Verified in Real Multi-Process PostgreSQL Tests** (`tests/test_distributed_coordination.py`): two spawned OS processes racing `queued -> running` (exactly 1 wins) and API cancellation racing stale worker failure finalization (`cancelled` always preserved).
+- **Not Verified in This Environment**: Live Redis (`localhost:6379`) is not running in this workspace, so real Redis Lua locking tests (`test_real_redis_lock_ownership_and_atomic_claim`) and real multi-process Celery broker/worker tests are explicitly skipped / unverified here. They must be run in an environment with a live Redis server and dedicated Celery broker/worker before claiming full multi-node broker verification.
 
 
 

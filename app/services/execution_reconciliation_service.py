@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import re
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set
 import uuid
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 from app.core.cache import CacheBackend, JobStore, get_cache_backend, job_store as default_job_store
 from app.core.logging import get_logger
@@ -367,17 +367,27 @@ class ExecutionReconciliationService:
         if new_status in _TERMINAL_JOB_STATUSES:
             self._job_store.clear_active_job("test_run", test_run_id, job_id)
 
-    def _mark_run_failed(self, db: Session, run: TestRun, now: datetime) -> None:
-        """Transition a non-terminal run to failed without overwriting cancelled/completed."""
+    def _mark_run_failed(self, db: Session, run: TestRun, now: datetime) -> bool:
+        """Atomically transition a non-terminal run to failed without overwriting cancelled/completed."""
         if run.status in _TERMINAL_RUN_STATUSES:
-            return
-        run.status = "failed"
-        if run.started_at is None:
-            run.started_at = now
+            return False
         started_utc = _ensure_utc(run.started_at)
-        run.completed_at = max(started_utc, now) if started_utc else now
+        fin = max(started_utc, now) if started_utc else now
+        values: Dict[str, Any] = {"status": "failed", "completed_at": fin}
+        if run.started_at is None:
+            values["started_at"] = now
+        stmt = (
+            update(TestRun)
+            .where(
+                TestRun.test_run_id == run.test_run_id,
+                TestRun.status.in_(("queued", "running")),
+            )
+            .values(**values)
+        )
+        res = db.execute(stmt)
         db.commit()
         db.refresh(run)
+        return bool(res.rowcount)
 
     def reconcile_test_run(
         self,

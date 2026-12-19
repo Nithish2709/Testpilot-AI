@@ -8,7 +8,7 @@ import threading
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence
 import uuid
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from app.core.cache import get_cache_backend
@@ -378,20 +378,28 @@ class ExecutionOrchestrationService:
 
     @staticmethod
     def _mark_run_failed_if_active(db: Session, test_run_id: uuid.UUID, completed_at: datetime) -> None:
-        """Mark run 'failed' ONLY if still queued/running (never overwrite 'cancelled')."""
+        """Atomically mark run 'failed' ONLY if still queued/running (never overwrite 'cancelled'/'completed')."""
         try:
             _safe_rollback(db)
-            fresh = TestRunRepository.get_by_id(db, test_run_id)
-            if fresh is not None and fresh.status in {"queued", "running"}:
-                fresh.status = "failed"
-                if fresh.started_at is None:
-                    fresh.started_at = completed_at
-                started_utc = _ensure_utc(fresh.started_at)
-                fin = _ensure_utc(completed_at) or datetime.now(timezone.utc)
-                if started_utc and fin < started_utc:
-                    fin = started_utc
-                fresh.completed_at = fin
-                db.commit()
+            fin = _ensure_utc(completed_at) or datetime.now(timezone.utc)
+            stmt = (
+                update(TestRun)
+                .where(
+                    TestRun.test_run_id == test_run_id,
+                    TestRun.status.in_(("queued", "running")),
+                )
+                .values(status="failed", completed_at=fin)
+            )
+            result = db.execute(stmt)
+            if result.rowcount:
+                fresh = TestRunRepository.get_by_id(db, test_run_id)
+                if fresh is not None and fresh.started_at is None:
+                    fresh.started_at = fin
+                elif fresh is not None and fresh.started_at is not None:
+                    started_utc = _ensure_utc(fresh.started_at)
+                    if started_utc and fin < started_utc:
+                        fresh.completed_at = started_utc
+            db.commit()
         except Exception:
             _safe_rollback(db)
 
@@ -474,10 +482,31 @@ class ExecutionOrchestrationService:
             # 5. Preflight engine availability and config validation
             required_engines = self._execution_manager.validate_request(request)
 
-            # 6. Transition TestRun: queued -> running (commit BEFORE executing engines)
-            run.status = "running"
-            run.started_at = started_at
+            # 6. Atomic conditional transition: queued -> running (cross-process safe even if lock expires)
+            transition_res = db.execute(
+                update(TestRun)
+                .where(TestRun.test_run_id == test_run_id, TestRun.status == "queued")
+                .values(status="running", started_at=started_at)
+            )
             db.commit()
+            if not transition_res.rowcount:
+                db.expire_all()
+                fresh = TestRunRepository.get_by_id(db, test_run_id)
+                if fresh is not None and fresh.status == "cancelled":
+                    raise ConflictError(
+                        code="TEST_RUN_CANCELLED",
+                        message="Test run was cancelled before execution started.",
+                    )
+                if fresh is not None and fresh.status == "running":
+                    raise ConflictError(
+                        code="TEST_RUN_ALREADY_RUNNING",
+                        message="Test run is already running in another worker.",
+                    )
+                state_label = fresh.status if fresh is not None else "missing"
+                raise ConflictError(
+                    code="INVALID_RUN_STATE",
+                    message=f"Cannot start execution for test run in state '{state_label}'.",
+                )
             db.refresh(run)
 
             logger.info(
@@ -544,7 +573,8 @@ class ExecutionOrchestrationService:
             else:
                 exec_result = self._execution_manager.execute(request)
 
-            # 8. Stale-result check: never overwrite a run cancelled while engines executed
+            # 8. Stale-result check: never overwrite a run cancelled by another process while engines executed
+            db.expire_all()
             db.refresh(run)
             if run.status == "cancelled" and exec_result.overall_status != ExecutionStatus.CANCELLED:
                 logger.warning(

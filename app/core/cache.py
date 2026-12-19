@@ -26,19 +26,29 @@ end
 
 
 class CacheBackend:
-    """Thread-safe cache wrapping Redis with automatic in-memory fallback when Redis is unreachable."""
+    """Thread-safe cache wrapping Redis with bounded reconnection and optional in-memory fallback."""
 
-    def __init__(self, redis_url: Optional[str] = None) -> None:
+    def __init__(self, redis_url: Optional[str] = None, reconnect_interval_seconds: float = 5.0) -> None:
         settings = get_settings()
         self._redis_url = redis_url or settings.redis_url
+        self._reconnect_interval_seconds = max(0.0, float(reconnect_interval_seconds))
         self._lock = threading.Lock()
         self._memory: Dict[str, Tuple[Any, Optional[float]]] = {}
         self._client: Optional[redis.Redis] = None
         self._redis_available: Optional[bool] = None
+        self._redis_retry_after: float = 0.0
+
+    def _mark_redis_unavailable(self) -> None:
+        self._redis_available = False
+        self._client = None
+        self._redis_retry_after = time.monotonic() + self._reconnect_interval_seconds
 
     def _get_redis(self) -> Optional[redis.Redis]:
         if self._redis_available is False:
-            return None
+            if time.monotonic() < self._redis_retry_after:
+                return None
+            # Cooldown elapsed: attempt reconnection
+            self._redis_available = None
         if self._client is None:
             try:
                 client = redis.Redis.from_url(
@@ -50,10 +60,15 @@ class CacheBackend:
                 client.ping()
                 self._client = client
                 self._redis_available = True
+                self._redis_retry_after = 0.0
             except Exception:
-                self._redis_available = False
+                self._mark_redis_unavailable()
                 return None
         return self._client
+
+    def is_redis_connected(self) -> bool:
+        """Return True when backed by a live Redis connection (False when disconnected/fallback)."""
+        return self._get_redis() is not None
 
     def reset_memory(self) -> None:
         """Reset in-memory store (used in tests)."""
@@ -72,7 +87,7 @@ class CacheBackend:
                 client.set(key, value, ex=ttl_seconds)
                 return
             except Exception:
-                self._redis_available = False
+                self._mark_redis_unavailable()
 
         with self._lock:
             expires_at = time.time() + ttl_seconds if ttl_seconds else None
@@ -84,7 +99,7 @@ class CacheBackend:
             try:
                 return client.get(key)
             except Exception:
-                self._redis_available = False
+                self._mark_redis_unavailable()
 
         with self._lock:
             self._purge_expired(key)
@@ -101,13 +116,24 @@ class CacheBackend:
                 client.delete(key)
                 return
             except Exception:
-                self._redis_available = False
+                self._mark_redis_unavailable()
 
         with self._lock:
             self._memory.pop(key, None)
 
-    def acquire_lock(self, key: str, ttl_seconds: int = 300) -> Optional[str]:
-        """Acquire a short-lived exclusive lock with a globally unique ownership token."""
+    def acquire_lock(
+        self,
+        key: str,
+        ttl_seconds: int = 300,
+        *,
+        require_distributed: bool = False,
+    ) -> Optional[str]:
+        """
+        Acquire a short-lived exclusive lock with a globally unique ownership token.
+
+        When require_distributed=True, raises RuntimeError if Redis is unavailable instead of
+        silently falling back to process-local in-memory locking.
+        """
         token = f"{time.time():.6f}:{uuid.uuid4().hex}"
         ttl = max(1, int(ttl_seconds))
         client = self._get_redis()
@@ -115,8 +141,12 @@ class CacheBackend:
             try:
                 acquired = client.set(key, token, nx=True, ex=ttl)
                 return token if acquired else None
-            except Exception:
-                self._redis_available = False
+            except Exception as exc:
+                self._mark_redis_unavailable()
+                if require_distributed:
+                    raise RuntimeError("Distributed Redis lock backend unavailable.") from exc
+        elif require_distributed:
+            raise RuntimeError("Distributed Redis lock backend unavailable.")
 
         now = time.time()
         with self._lock:
@@ -140,7 +170,7 @@ class CacheBackend:
                     return None
                 return int(ttl)
             except Exception:
-                self._redis_available = False
+                self._mark_redis_unavailable()
 
         with self._lock:
             self._purge_expired(key)
@@ -158,7 +188,7 @@ class CacheBackend:
                 renewed = client.eval(_LUA_RENEW_LOCK, 1, key, token, str(ttl))
                 return bool(renewed)
             except Exception:
-                self._redis_available = False
+                self._mark_redis_unavailable()
 
         now = time.time()
         with self._lock:
@@ -177,7 +207,7 @@ class CacheBackend:
                 deleted = client.eval(_LUA_RELEASE_LOCK, 1, key, token)
                 return bool(deleted)
             except Exception:
-                self._redis_available = False
+                self._mark_redis_unavailable()
 
         with self._lock:
             self._purge_expired(key)
@@ -201,7 +231,7 @@ class CacheBackend:
                     ttl = window_seconds
                 return int(count), max(1, int(ttl))
             except Exception:
-                self._redis_available = False
+                self._mark_redis_unavailable()
 
         now = time.time()
         with self._lock:
@@ -267,6 +297,22 @@ class JobStore:
 
     def set_active_job(self, job_type: str, resource_id: str, job_id: str) -> None:
         self.cache.set(f"active_job:{job_type}:{resource_id}", job_id, ttl_seconds=self.ttl_seconds)
+
+    def claim_active_job(self, job_type: str, resource_id: str, job_id: str) -> bool:
+        """Atomically claim active_job:<type>:<resource_id> with NX semantics (no check-then-set race)."""
+        key = f"active_job:{job_type}:{resource_id}"
+        client = self.cache._get_redis()
+        if client is not None:
+            try:
+                return bool(client.set(key, job_id, nx=True, ex=self.ttl_seconds))
+            except Exception:
+                self.cache._mark_redis_unavailable()
+        with self.cache._lock:
+            self.cache._purge_expired(key)
+            if key in self.cache._memory:
+                return False
+            self.cache._memory[key] = (job_id, time.time() + self.ttl_seconds)
+            return True
 
     def get_active_job(self, job_type: str, resource_id: str) -> Optional[str]:
         return self.cache.get(f"active_job:{job_type}:{resource_id}")

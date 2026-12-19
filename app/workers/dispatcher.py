@@ -35,15 +35,23 @@ def enqueue_async_job(
         eff_corr_id = assigned_job_id
 
     if prevent_duplicate_active:
-        existing_job_id = job_store.get_active_job(job_type, resource_id)
-        if existing_job_id:
-            existing = job_store.get_job(existing_job_id)
+        claimed = job_store.claim_active_job(job_type, resource_id, assigned_job_id)
+        if not claimed:
+            existing_job_id = job_store.get_active_job(job_type, resource_id)
+            existing = job_store.get_job(existing_job_id) if existing_job_id else None
             if existing and existing.get("status") in {"queued", "running"}:
                 raise ConflictError(
                     code="DUPLICATE_DISPATCH",
                     message=f"An active '{job_type}' job is already queued or running for this resource.",
                 )
-            job_store.clear_active_job(job_type, resource_id, existing_job_id)
+            # Clear stale terminal pointer and retry atomic claim once
+            if existing_job_id:
+                job_store.clear_active_job(job_type, resource_id, existing_job_id)
+            if not job_store.claim_active_job(job_type, resource_id, assigned_job_id):
+                raise ConflictError(
+                    code="DUPLICATE_DISPATCH",
+                    message=f"An active '{job_type}' job is already queued or running for this resource.",
+                )
 
     now_iso = datetime.now(timezone.utc).isoformat()
     job_store.save_job(
@@ -59,7 +67,8 @@ def enqueue_async_job(
             "updated_at": now_iso,
         },
     )
-    job_store.set_active_job(job_type, resource_id, assigned_job_id)
+    if not prevent_duplicate_active:
+        job_store.set_active_job(job_type, resource_id, assigned_job_id)
 
     if not settings.celery_task_always_eager:
         dispatch_kwargs = {"job_id": assigned_job_id, **task_kwargs}
