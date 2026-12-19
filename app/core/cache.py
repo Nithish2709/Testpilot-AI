@@ -202,6 +202,17 @@ class JobStore:
         raw = self.cache.get(f"job:{job_id}")
         return json.loads(raw) if raw else None
 
+    def set_active_job(self, job_type: str, resource_id: str, job_id: str) -> None:
+        self.cache.set(f"active_job:{job_type}:{resource_id}", job_id, ttl_seconds=self.ttl_seconds)
+
+    def get_active_job(self, job_type: str, resource_id: str) -> Optional[str]:
+        return self.cache.get(f"active_job:{job_type}:{resource_id}")
+
+    def clear_active_job(self, job_type: str, resource_id: str, job_id: Optional[str] = None) -> None:
+        key = f"active_job:{job_type}:{resource_id}"
+        if job_id is None or self.cache.get(key) == job_id:
+            self.cache.delete(key)
+
 
 _cache_backend = CacheBackend()
 rate_limiter = RateLimiter(_cache_backend)

@@ -4,12 +4,13 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 import uuid
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from app.ai.langgraph_pipeline import build_planning_graph, build_reporting_graph
 from app.core.cache import get_cache_backend, job_store
 from app.core.config import get_settings
-from app.core.logging import get_logger
+from app.core.exceptions import AppError, ConflictError, NotFoundError
+from app.core.logging import correlation_id_ctx, get_logger
 from app.db.session import get_session_factory
 from app.execution.evidence_store import DEFAULT_EVIDENCE_ROOT_DIR, LocalEvidenceStore
 from app.models import AgentExecution, Report, Requirement, TestRun
@@ -134,47 +135,317 @@ def analyze_requirements_task(
             return {"status": "failed"}
 
 
-@celery_app.task(name="testpilot.execute_test_run")
-def execute_test_run_task(job_id: str, test_run_id: str, session_override: Optional[Session] = None) -> Dict[str, Any]:
-    """Orchestrate asynchronous test-run execution lifecycle (respecting cancellation)."""
-    _update_job(job_id, "test_run", "running", resource_id=test_run_id)
+def _build_default_orchestration_service():
+    """Lazily construct ExecutionOrchestrationService without importing Locust or Playwright eagerly."""
+    from app.execution.locust_engine import register_locust_engine
+    from app.execution.manager import ExecutionManager
+    from app.execution.playwright_engine import register_playwright_engine
+    from app.services.execution_orchestration_service import ExecutionOrchestrationService
 
-    def _process(db: Session) -> Dict[str, Any]:
-        run = db.get(TestRun, uuid.UUID(test_run_id))
-        if not run:
-            _update_job(job_id, "test_run", "failed", resource_id=test_run_id, error="Test run not found.")
-            return {"status": "failed"}
-        if run.status == "cancelled":
-            _update_job(job_id, "test_run", "cancelled", resource_id=test_run_id)
-            return {"status": "cancelled"}
+    manager = ExecutionManager()
+    register_locust_engine(manager)
+    register_playwright_engine(manager)
+    return ExecutionOrchestrationService(manager)
 
-        run.status = "running"
-        run.started_at = datetime.now(timezone.utc)
-        db.flush()
 
-        # In Stage 7 API integration, execution engine orchestration hooks are dispatched asynchronously
-        # without keeping HTTP requests open; Stage 10 wires full Locust/Playwright distributed runners.
-        run.status = "completed"
-        run.completed_at = datetime.now(timezone.utc)
-        db.flush()
-        result_payload = {"test_run_id": test_run_id, "status": run.status}
-        _update_job(job_id, "test_run", "completed", resource_id=test_run_id, result=result_payload)
-        return result_payload
+def _map_execution_status_to_job_status(exec_status_value: str) -> str:
+    """Explicit mapping from ExecutionStatus values to JobStore statuses."""
+    allowed = {"queued", "running", "completed", "partial", "failed", "cancelled"}
+    return exec_status_value if exec_status_value in allowed else "failed"
 
-    if session_override is not None:
-        return _process(session_override)
 
-    factory = get_session_factory()
-    with factory() as db:
+@celery_app.task(name="testpilot.execute_test_run", bind=True, max_retries=2, default_retry_delay=10)
+def execute_test_run_task(
+    self,
+    job_id: str,
+    test_run_id: str,
+    correlation_id: Optional[str] = None,
+    execution_timeout_seconds: Optional[float] = None,
+    target_base_url: Optional[str] = None,
+    session_override: Optional[Session] = None,
+    orchestration_service_override: Optional[Any] = None,
+    evidence_store_override: Optional[Any] = None,
+    allow_retry_with_override: bool = False,
+) -> Dict[str, Any]:
+    """
+    Execute a TestRun asynchronously via ExecutionOrchestrationService.
+
+    Accepts JSON-serializable identifiers/parameters only (overrides exist solely for unit tests).
+    Transient pre-execution DB connectivity errors are retryable; already-started runs are NEVER
+    blindly retried to avoid duplicate test execution.
+    """
+    from app.services.evidence_service import sanitize_text_secrets
+
+    eff_corr_id = correlation_id or correlation_id_ctx.get("-")
+    if eff_corr_id == "-":
+        eff_corr_id = job_id
+    corr_token = correlation_id_ctx.set(eff_corr_id)
+
+    try:
         try:
-            res = _process(db)
-            db.commit()
-            return res
+            run_uuid = uuid.UUID(str(test_run_id))
+        except (ValueError, TypeError):
+            err_msg = "Invalid test_run_id format."
+            result_payload = {
+                "job_id": job_id,
+                "test_run_id": str(test_run_id),
+                "correlation_id": eff_corr_id,
+                "status": "failed",
+                "error_category": "invalid_request",
+                "error_message": err_msg,
+            }
+            _update_job(job_id, "test_run", "failed", resource_id=str(test_run_id), result=result_payload, error=err_msg)
+            job_store.clear_active_job("test_run", str(test_run_id), job_id)
+            return result_payload
+
+        owns_session = session_override is None
+        db: Optional[Session] = None
+        run_may_have_started = False
+
+        try:
+            db = session_override if session_override is not None else get_session_factory()()
+            run = db.get(TestRun, run_uuid)
+            if not run:
+                err_msg = "Test run not found."
+                result_payload = {
+                    "job_id": job_id,
+                    "test_run_id": test_run_id,
+                    "correlation_id": eff_corr_id,
+                    "status": "failed",
+                    "error_category": "test_run_not_found",
+                    "error_message": err_msg,
+                }
+                _update_job(job_id, "test_run", "failed", resource_id=test_run_id, result=result_payload, error=err_msg)
+                job_store.clear_active_job("test_run", test_run_id, job_id)
+                return result_payload
+
+            if run.status == "cancelled":
+                result_payload = {
+                    "job_id": job_id,
+                    "test_run_id": test_run_id,
+                    "correlation_id": eff_corr_id,
+                    "status": "cancelled",
+                    "run_status": "cancelled",
+                    "error_category": "cancelled",
+                }
+                _update_job(job_id, "test_run", "cancelled", resource_id=test_run_id, result=result_payload)
+                job_store.clear_active_job("test_run", test_run_id, job_id)
+                return result_payload
+
+            if run.status in {"completed", "failed"}:
+                result_payload = {
+                    "job_id": job_id,
+                    "test_run_id": test_run_id,
+                    "correlation_id": eff_corr_id,
+                    "status": run.status,
+                    "run_status": run.status,
+                    "skipped_reason": "already_terminal",
+                }
+                _update_job(job_id, "test_run", run.status, resource_id=test_run_id, result=result_payload)
+                job_store.clear_active_job("test_run", test_run_id, job_id)
+                return result_payload
+
+            if run.status == "running":
+                logger.info("test_run_task_duplicate_skipped", job_id=job_id, test_run_id=test_run_id)
+                result_payload = {
+                    "job_id": job_id,
+                    "test_run_id": test_run_id,
+                    "correlation_id": eff_corr_id,
+                    "status": "running",
+                    "run_status": "running",
+                    "skipped_reason": "already_running",
+                }
+                return result_payload
+
+            settings = get_settings()
+            ev_store = evidence_store_override or LocalEvidenceStore(
+                root_dir=settings.evidence_root_dir or DEFAULT_EVIDENCE_ROOT_DIR
+            )
+            orchestrator = orchestration_service_override or _build_default_orchestration_service()
+
+            _update_job(job_id, "test_run", "running", resource_id=test_run_id)
+            logger.info("test_run_task_started", job_id=job_id, test_run_id=test_run_id, correlation_id=eff_corr_id)
+
+            run_may_have_started = True
+            outcome = orchestrator.orchestrate_test_run(
+                db,
+                test_run_id=run_uuid,
+                target_base_url=target_base_url,
+                evidence_store=ev_store,
+                execution_timeout_seconds=execution_timeout_seconds,
+                correlation_id=eff_corr_id,
+            )
+
+            job_status = _map_execution_status_to_job_status(outcome.final_status.value)
+            result_payload = {
+                "job_id": job_id,
+                "test_run_id": test_run_id,
+                "execution_id": outcome.execution_id,
+                "correlation_id": outcome.correlation_id,
+                "status": job_status,
+                "run_status": outcome.run_status,
+                "engines_used": [e.value for e in outcome.engines_used],
+                "duration_ms": outcome.duration_ms,
+                "error_category": outcome.error_category,
+                "error_message": outcome.error_message,
+            }
+            _update_job(
+                job_id,
+                "test_run",
+                job_status,
+                resource_id=test_run_id,
+                result=result_payload,
+                error=outcome.error_message if job_status == "failed" else None,
+            )
+            job_store.clear_active_job("test_run", test_run_id, job_id)
+            logger.info(
+                "test_run_task_finished",
+                job_id=job_id,
+                test_run_id=test_run_id,
+                status=job_status,
+                run_status=outcome.run_status,
+                duration_ms=outcome.duration_ms,
+            )
+            return result_payload
+
+        except ConflictError as exc:
+            if db is not None:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            if exc.code == "TEST_RUN_CANCELLED":
+                result_payload = {
+                    "job_id": job_id,
+                    "test_run_id": test_run_id,
+                    "correlation_id": eff_corr_id,
+                    "status": "cancelled",
+                    "run_status": "cancelled",
+                    "error_category": "cancelled",
+                }
+                _update_job(job_id, "test_run", "cancelled", resource_id=test_run_id, result=result_payload)
+                job_store.clear_active_job("test_run", test_run_id, job_id)
+                return result_payload
+            if exc.code == "TEST_RUN_ALREADY_RUNNING":
+                logger.info("test_run_task_duplicate_conflict", job_id=job_id, test_run_id=test_run_id)
+                return {
+                    "job_id": job_id,
+                    "test_run_id": test_run_id,
+                    "correlation_id": eff_corr_id,
+                    "status": "running",
+                    "skipped_reason": "already_running",
+                }
+            safe_err = sanitize_text_secrets(str(exc))
+            result_payload = {
+                "job_id": job_id,
+                "test_run_id": test_run_id,
+                "correlation_id": eff_corr_id,
+                "status": "failed",
+                "error_category": "state_conflict",
+                "error_message": safe_err,
+            }
+            _update_job(job_id, "test_run", "failed", resource_id=test_run_id, result=result_payload, error=safe_err)
+            job_store.clear_active_job("test_run", test_run_id, job_id)
+            return result_payload
+
+        except (OperationalError, InterfaceError) as exc:
+            if db is not None:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            retries = getattr(self.request, "retries", 0)
+            max_retries = getattr(self, "max_retries", 0)
+            # Only retry transient DB errors BEFORE execution started; never duplicate an active run.
+            if not run_may_have_started and retries < max_retries and (session_override is None or allow_retry_with_override):
+                _update_job(
+                    job_id,
+                    "test_run",
+                    "queued",
+                    resource_id=test_run_id,
+                    result={"job_id": job_id, "test_run_id": test_run_id, "retry_attempt": retries + 1},
+                )
+                logger.warning(
+                    "test_run_task_retrying_transient_db",
+                    job_id=job_id,
+                    test_run_id=test_run_id,
+                    retries=retries,
+                    error_type=type(exc).__name__,
+                )
+                raise self.retry(exc=exc, countdown=10)
+
+            err_msg = "Database unavailable during test run execution."
+            result_payload = {
+                "job_id": job_id,
+                "test_run_id": test_run_id,
+                "correlation_id": eff_corr_id,
+                "status": "failed",
+                "error_category": "database_unavailable",
+                "error_message": err_msg,
+                "retries_exhausted": (not run_may_have_started and retries >= max_retries),
+            }
+            _update_job(job_id, "test_run", "failed", resource_id=test_run_id, result=result_payload, error=err_msg)
+            job_store.clear_active_job("test_run", test_run_id, job_id)
+            logger.error("test_run_task_db_unavailable", job_id=job_id, test_run_id=test_run_id, error_type=type(exc).__name__)
+            return result_payload
+
+        except AppError as exc:
+            if db is not None:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            safe_err = sanitize_text_secrets(exc.message)
+            result_payload = {
+                "job_id": job_id,
+                "test_run_id": test_run_id,
+                "correlation_id": eff_corr_id,
+                "status": "failed",
+                "error_category": exc.code.lower(),
+                "error_message": safe_err,
+            }
+            _update_job(job_id, "test_run", "failed", resource_id=test_run_id, result=result_payload, error=safe_err)
+            job_store.clear_active_job("test_run", test_run_id, job_id)
+            logger.error("test_run_task_app_error", job_id=job_id, test_run_id=test_run_id, error_code=exc.code)
+            return result_payload
+
         except Exception as exc:
-            db.rollback()
-            logger.error("test_run_task_failed", job_id=job_id, error=type(exc).__name__)
-            _update_job(job_id, "test_run", "failed", resource_id=test_run_id, error="Test run orchestration failed.")
-            return {"status": "failed"}
+            if db is not None:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+            safe_err = sanitize_text_secrets(str(exc))
+            err_code = getattr(exc, "error_code", None)
+            err_cat = str(err_code).lower() if err_code else "worker_exception"
+            result_payload = {
+                "job_id": job_id,
+                "test_run_id": test_run_id,
+                "correlation_id": eff_corr_id,
+                "status": "failed",
+                "error_category": err_cat,
+                "error_message": safe_err or "Test run orchestration failed.",
+            }
+            _update_job(
+                job_id,
+                "test_run",
+                "failed",
+                resource_id=test_run_id,
+                result=result_payload,
+                error=result_payload["error_message"],
+            )
+            job_store.clear_active_job("test_run", test_run_id, job_id)
+            logger.error("test_run_task_failed", job_id=job_id, test_run_id=test_run_id, error=type(exc).__name__)
+            return result_payload
+
+        finally:
+            if db is not None and owns_session:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+    finally:
+        correlation_id_ctx.reset(corr_token)
 
 
 @celery_app.task(name="testpilot.generate_report")

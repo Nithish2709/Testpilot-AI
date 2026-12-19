@@ -4,12 +4,15 @@ from datetime import datetime, timezone
 from typing import Optional, Tuple
 import uuid
 from sqlalchemy.orm import Session
+from app.core.cache import job_store
 from app.core.exceptions import (
     AuthorizationError,
     ConflictError,
     NotFoundError,
+    ServiceUnavailableError,
     ValidationDomainError,
 )
+from app.core.logging import correlation_id_ctx
 from app.core.middleware import log_audit_event
 from app.core.security import validate_target_url
 from app.models import Application, Project, Report, TestConfiguration, TestRun, User, Workflow
@@ -275,30 +278,78 @@ class TestRunService:
         run = TestRunRepository.create(db, project_id=project.project_id, config=cfg)
         db.commit()
 
-        job_id = enqueue_async_job(
-            job_type="test_run",
-            celery_task=execute_test_run_task,
-            resource_id=str(run.test_run_id),
-            task_kwargs={"test_run_id": str(run.test_run_id)},
-        )
+        corr_id = correlation_id_ctx.get("-")
+        try:
+            job_id = enqueue_async_job(
+                job_type="test_run",
+                celery_task=execute_test_run_task,
+                resource_id=str(run.test_run_id),
+                task_kwargs={"test_run_id": str(run.test_run_id)},
+                correlation_id=corr_id if corr_id != "-" else None,
+                prevent_duplicate_active=True,
+                raise_on_dispatch_error=True,
+            )
+        except ServiceUnavailableError:
+            run.status = "failed"
+            run.completed_at = datetime.now(timezone.utc)
+            db.commit()
+            raise
+
         log_audit_event("TEST_RUN_START", actor_id=str(current_user.user_id), resource_type="test_run", resource_id=str(run.test_run_id))
         return run, job_id
 
     @staticmethod
-    def cancel_run(db: Session, test_run_id: uuid.UUID, current_user: User) -> TestRun:
+    def cancel_run(
+        db: Session,
+        test_run_id: uuid.UUID,
+        current_user: User,
+        *,
+        orchestration_service: Optional[object] = None,
+    ) -> TestRun:
         ensure_writer(current_user)
         run = TestRunService.get_run_or_403(db, test_run_id, current_user)
-        if run.status in ("completed", "failed", "cancelled"):
+        if run.status in ("completed", "failed"):
             raise ConflictError(
                 code="INVALID_RUN_STATE",
                 message=f"Cannot cancel a test run that is already in state '{run.status}'.",
             )
-        run.status = "cancelled"
-        if run.started_at is not None and run.completed_at is None:
-            run.completed_at = datetime.now(timezone.utc)
-        db.commit()
-        db.refresh(run)
-        log_audit_event("TEST_RUN_CANCEL", actor_id=str(current_user.user_id), resource_type="test_run", resource_id=str(run.test_run_id))
+
+        if orchestration_service is not None:
+            orchestration_service.cancel_test_run(db, test_run_id=test_run_id, current_user=current_user)
+            db.refresh(run)
+        elif run.status != "cancelled":
+            run.status = "cancelled"
+            if run.started_at is not None and run.completed_at is None:
+                run.completed_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(run)
+            log_audit_event("TEST_RUN_CANCEL", actor_id=str(current_user.user_id), resource_type="test_run", resource_id=str(run.test_run_id))
+
+        # Keep JobStore synchronized with cancelled TestRun state
+        active_job_id = job_store.get_active_job("test_run", str(run.test_run_id))
+        if active_job_id:
+            existing_job = job_store.get_job(active_job_id) or {}
+            job_store.save_job(
+                active_job_id,
+                {
+                    **existing_job,
+                    "job_id": active_job_id,
+                    "job_type": "test_run",
+                    "status": "cancelled",
+                    "resource_id": str(run.test_run_id),
+                    "result": {
+                        **(existing_job.get("result") or {}),
+                        "job_id": active_job_id,
+                        "test_run_id": str(run.test_run_id),
+                        "status": "cancelled",
+                        "run_status": "cancelled",
+                        "error_category": "cancelled",
+                    },
+                    "error": None,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            job_store.clear_active_job("test_run", str(run.test_run_id), active_job_id)
         return run
 
 

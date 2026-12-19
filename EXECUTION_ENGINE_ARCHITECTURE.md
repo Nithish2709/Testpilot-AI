@@ -212,7 +212,27 @@ Because local filesystem unlinks and PostgreSQL transactions cannot share a sing
   - **Clean exit (`EXECUTION_TIMEOUT`)**: worker exited within grace period; `TestRun.status` transitions to `failed` and the dispatch lock is released.
   - **Lingering thread (`EXECUTION_TIMEOUT_CLEANUP_PENDING`)**: Python threads cannot be force-killed safely; `TestRun.status` remains `running` (never falsely marked `failed` while silently active), the dispatch lock remains held, and the future is tracked in `active_timed_out_run_ids()` until its `done_callback` releases the lock on exit.
 - **Structured Telemetry**: Propagates `test_run_id`, `execution_id`, `correlation_id` (via `correlation_id_ctx`), `engines`, `duration_ms`, `final_status`, `run_status`, and `error_category` through `structlog` and audit logs with `sanitize_text_secrets()`.
-- **Remaining Limitations**: Celery `execute_test_run_task()` wiring, AI defect/root-cause analysis, report generation, and distributed multi-node execution remain deferred to subsequent phases.
+- **Remaining Limitations**: AI defect/root-cause analysis, report generation, and distributed multi-node execution remain deferred to subsequent phases.
+
+---
+
+## 9. Celery Execution Lifecycle Integration (Phase 4.3)
+
+### Dispatch Flow & JobStore Integration (`app/workers/dispatcher.py`, `app/core/cache.py`)
+- `TestRunService.start_run()` creates the `TestRun` and calls `enqueue_async_job(..., prevent_duplicate_active=True, raise_on_dispatch_error=True)`.
+- `enqueue_async_job()` registers the job in `JobStore`, tracks active resource dispatch (`active_job:test_run:<test_run_id>`), propagates `correlation_id` in both task kwargs and Celery headers, and submits only JSON-serializable identifiers/parameters (never ORM instances or sessions).
+- If `apply_async()` fails (broker unavailable / submission error), the job is immediately marked `failed` (`error_category="broker_unavailable"`) rather than left permanently `queued`, `TestRun` is transitioned to `failed`, and `ServiceUnavailableError("BROKER_UNAVAILABLE")` is raised.
+
+### Worker Responsibilities & Session Lifecycle (`app/workers/tasks.py`)
+- `execute_test_run_task` (`testpilot.execute_test_run`, `max_retries=2`, `default_retry_delay=10`) opens its own fresh SQLAlchemy session per invocation and always closes it in `finally`.
+- Worker module import never eagerly imports or launches Locust/gevent or Playwright; `_build_default_orchestration_service()` registers both engine adapters lazily at execution time.
+- Job statuses explicitly map `ExecutionStatus` values (`queued`, `running`, `completed`, `partial`, `failed`, `cancelled`), carrying `job_id`, `test_run_id`, `execution_id`, `correlation_id`, `run_status`, `duration_ms`, `error_category`, and sanitized `error_message` (`sanitize_text_secrets()`).
+
+### Retry & Cancellation Policy
+- **Retryable (ONLY pre-execution transient infrastructure errors)**: `OperationalError` / `InterfaceError` occurring *before* `TestRun` starts triggers bounded `self.retry()` (marking `JobStore` back to `queued` with `retry_attempt`); retry exhaustion marks the job `failed` (`retries_exhausted=True`).
+- **Terminal (NO automatic retry)**: Once execution may have started, engine failures, timeouts, validation/state conflicts, and unexpected worker exceptions record terminal `failed` status instead of blind-retrying and duplicating execution. Duplicate deliveries against `running`/`completed`/`failed` runs exit cleanly without re-executing.
+- **Cancellation**: `TestRunService.cancel_run()` is idempotent on already-cancelled runs, persists `TestRun.status = "cancelled"`, synchronizes the active `JobStore` record to `cancelled`, and delegates to `ExecutionOrchestrationService.cancel_test_run()` when provided. Queued tasks check `run.status == "cancelled"` before starting engines.
+- **Known Limitations**: Horizontal multi-node Celery execution is not verified in this workspace (in-memory `CacheBackend` fallback is single-process; production deployments require Redis). AI defect analysis, report generation, and frontend UI remain deferred.
 
 
 
