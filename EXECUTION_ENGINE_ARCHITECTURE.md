@@ -284,5 +284,27 @@ Because local filesystem unlinks and PostgreSQL transactions cannot share a sing
 - **Verified in Real Multi-Process PostgreSQL Tests** (`tests/test_distributed_coordination.py`): two spawned OS processes racing `queued -> running` (exactly 1 wins) and API cancellation racing stale worker failure finalization (`cancelled` always preserved).
 - **Not Verified in This Environment**: Live Redis (`localhost:6379`) is not running in this workspace, so real Redis Lua locking tests (`test_real_redis_lock_ownership_and_atomic_claim`) and real multi-process Celery broker/worker tests are explicitly skipped / unverified here. They must be run in an environment with a live Redis server and dedicated Celery broker/worker before claiming full multi-node broker verification.
 
+---
+
+## 12. Real Redis & Celery Multi-Worker Integration Verification (Phase 4.6)
+
+### Reusable Integration Infrastructure (`tests/integration_fixtures.py`, `tests/test_real_redis_celery_integration.py`)
+- **Isolation**: Real Redis tests use `TEST_REDIS_URL` (defaults to DB `15` on the configured Redis host) with per-test unique prefixes deleted via `SCAN`+`DELETE` (never `FLUSHALL`). Real Celery tests use `TEST_CELERY_BROKER_URL` (defaults to DB `14`) and unique per-test queues (`testpilot.it.<hex>`).
+- **No Silent Mock Fallback**: Tests call `require_live_redis()` and explicitly call `pytest.skip(...)` when Redis is unreachable; skipped tests are never reported as verified guarantees.
+- **Worker Lifecycle**: `start_celery_worker_subprocess()` launches isolated `celery -A app.workers.celery_app:celery_app worker --pool=solo -Q <queue>` processes and `stop_celery_worker_subprocess()` terminates them cleanly with bounded kill fallback.
+
+### Test Execution Instructions (When Redis Is Running)
+1. Start an isolated local Redis server (for example via Docker Desktop: `docker run --rm -p 6379:6379 redis:7-alpine`).
+2. Optionally set `TEST_REDIS_URL` (e.g. `redis://127.0.0.1:6379/15`) and `TEST_CELERY_BROKER_URL` (e.g. `redis://127.0.0.1:6379/14`).
+3. Run: `pytest -v tests/test_real_redis_celery_integration.py tests/test_distributed_coordination.py`.
+
+### Verified vs. Unverified Status in This Workspace
+- **Verified**: Unit & mocked concurrency tests, real multi-process PostgreSQL 18.0 atomic `queued -> running` exclusivity, and cross-process PostgreSQL cancellation-vs-stale-fail tests.
+- **Not Verified (Explicitly Skipped)**: Neither a local Redis server (`127.0.0.1:6379`) nor the Docker Desktop Linux engine (`dockerDesktopLinuxEngine`) was running in this environment. Real Redis Lua lock exclusivity, real Redis `claim_active_job()` races, and real two-worker Celery broker delivery remain **unverified** until executed against a live Redis server.
+
+### Deployment Requirements
+- Production and staging deployments must configure shared Redis (`REDIS_URL`, `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND`) and disable `CELERY_TASK_ALWAYS_EAGER=false`.
+- Cross-process cancellation of an active engine subprocess running in a different worker relies on PostgreSQL `TestRun.status = 'cancelled'` guards; direct remote subprocess termination requires worker-side polling/control commands in a future deployment hardening pass.
+
 
 
