@@ -192,5 +192,25 @@ Because local filesystem unlinks and PostgreSQL transactions cannot share a sing
   - Verified in `tests/test_result_processing.py` across Playwright success/failure/timeout/skipped steps, Locust metrics without fabrication, hybrid partial failures, evidence-to-result linking, idempotent & strict duplicate handling, atomic rollback, missing test run, invalid task/workflow/execution associations, cancelled executions, and secret redaction.
   - **Remaining Limitations**: `locust_worker.py` currently emits average/min/max response times, throughput, error rate, and counts (percentiles such as median/p95/p99 are normalized when present in engine output rather than fabricated); `execute_test_run_task` Celery orchestration, AI result analysis, Defect persistence, and Report generation remain deferred to subsequent phases.
 
+---
+
+## 8. Execution Orchestration Integration (Phase 4.2)
+
+### Orchestration Flow (`app/services/execution_orchestration_service.py`)
+`ExecutionOrchestrationService` provides a FastAPI- and Celery-independent orchestration boundary connecting `ExecutionManager` with `ResultProcessingService`:
+`TestRun Validation -> Snapshot Request Build -> Preflight Engine Validation -> Run Transition (queued -> running) -> ExecutionManager.execute() -> Stale/Cancellation Check -> ResultProcessingService.process_execution_result() -> OrchestrationOutcome`.
+
+### Lifecycle, Locking & Snapshot Guarantees
+- **State Machine**: Only `queued` runs may enter orchestration (`running` raises `ConflictError("TEST_RUN_ALREADY_RUNNING")`; terminal `completed`/`failed`/`cancelled` runs raise `ConflictError("INVALID_RUN_STATE")`).
+- **Duplicate Dispatch Prevention**: Acquires a short-lived exclusive lock (`CacheBackend.acquire_lock("lock:test_run_exec:<test_run_id>")`) before persisting `queued -> running`, releasing it in `finally`.
+- **Immutable Snapshots**: Deep-copies `TestRun.configuration_snapshot` and `SimulationTask.workflow_snapshot` when constructing `ExecutionRequest`; validates cross-project `Workflow`, cross-run `SimulationTask`, and cross-run `WorkflowExecution` associations prior to launching any engine.
+- **No Premature Completion**: `TestRun.status` stays `running` until `ResultProcessingService` atomically commits `TestResult`, `PerformanceMetric`, `Evidence`, and terminal status. Result-processing or DB failures roll back cleanly and transition active runs to `failed` while re-raising explicit errors.
+
+### Cancellation, Timeout & Observability
+- **`cancel_test_run()`**: Marks `TestRun.status = "cancelled"` in PostgreSQL *before* calling `ExecutionManager.cancel()`, ensuring concurrent workers returning late non-cancelled results hit the stale-result guard (`TEST_RUN_CANCELLED`) and cannot overwrite a cancelled run.
+- **Timeout Handling**: Optional `execution_timeout_seconds` runs `ExecutionManager.execute()` with a bounded future wait, invokes `ExecutionManager.cancel()` on timeout, marks active runs `failed`, and raises `EngineExecutionFailedError("EXECUTION_TIMEOUT")`.
+- **Structured Telemetry**: Propagates `test_run_id`, `execution_id`, `correlation_id` (via `correlation_id_ctx`), `engines`, `duration_ms`, `final_status`, `run_status`, and `error_category` through `structlog` and audit logs with `sanitize_text_secrets()`.
+- **Remaining Limitations**: Celery `execute_test_run_task()` wiring, AI defect/root-cause analysis, report generation, and distributed multi-node execution remain deferred to subsequent phases.
+
 
 
