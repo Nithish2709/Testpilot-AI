@@ -63,6 +63,12 @@ def main() -> int:
 
     fail_path = os.environ.get("TESTPILOT_MOCK_FAIL_PATH") or None
     delay_s = float(os.environ.get("TESTPILOT_MOCK_DELAY_S", "0.005"))
+    ready_flag = os.environ.get("TESTPILOT_READY_FLAG")
+    if ready_flag:
+        try:
+            Path(ready_flag).write_text("ready", encoding="utf-8")
+        except OSError:
+            pass
 
     return run_worker_from_files(
         Path(args.input),

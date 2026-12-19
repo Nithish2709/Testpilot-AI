@@ -685,3 +685,82 @@ def test_orchestrate_invalid_task_associations_and_timeout(api_db_session: Sessi
     assert run3.test_run_id in slow_pw.cancelled_run_ids
     api_db_session.refresh(run3)
     assert run3.status == "failed"
+
+
+def test_orchestrate_timeout_cleanup_pending_tracks_lingering_worker(api_db_session: Session):
+    """If a timed-out engine ignores cancel beyond grace period, run stays 'running' & locked until exit."""
+    cache = _reset_cache()
+    import threading
+
+    user, _, wf, _, _, run = _seed_orchestration_graph(api_db_session, create_sim_task=False, suffix="linger")
+    release_worker = threading.Event()
+
+    def _stubborn_exec(*_args):
+        release_worker.wait(timeout=5.0)
+        now = datetime.now(timezone.utc)
+        return EngineExecutionResult(
+            engine_type=EngineType.PLAYWRIGHT,
+            status=ExecutionStatus.COMPLETED,
+            started_at=now,
+            completed_at=now,
+        )
+
+    stubborn = _StubEngine(EngineType.PLAYWRIGHT, execute_fn=_stubborn_exec)
+    orch = ExecutionOrchestrationService(ExecutionManager([stubborn]))
+
+    with pytest.raises(EngineExecutionFailedError) as exc_info:
+        orch.orchestrate_test_run(
+            api_db_session,
+            test_run_id=run.test_run_id,
+            current_user=user,
+            execution_timeout_seconds=0.05,
+            timeout_cleanup_grace_seconds=0.05,
+            tasks=[
+                EngineTaskSpec(
+                    task_id="linger-t1",
+                    workflow_id=wf.workflow_id,
+                    engine_type=EngineType.PLAYWRIGHT,
+                    steps=[BrowserStepSpec(step_order=1, action=BrowserAction.NAVIGATE, url="/")],
+                )
+            ],
+        )
+
+    assert exc_info.value.error_code == "EXECUTION_TIMEOUT_CLEANUP_PENDING"
+    assert run.test_run_id in stubborn.cancelled_run_ids
+    assert run.test_run_id in orch.active_timed_out_run_ids()
+    # Must NOT mark TestRun 'failed' while background thread is still alive
+    api_db_session.refresh(run)
+    assert run.status == "running"
+    # Dispatch lock stays held until lingering thread exits
+    assert cache.acquire_lock(f"lock:test_run_exec:{run.test_run_id}", ttl_seconds=10) is None
+
+    # Allow stubborn worker to exit cleanly and confirm tracking + lock release
+    release_worker.set()
+    for _ in range(50):
+        if run.test_run_id not in orch.active_timed_out_run_ids():
+            break
+        time.sleep(0.02)
+    assert run.test_run_id not in orch.active_timed_out_run_ids()
+    tok = cache.acquire_lock(f"lock:test_run_exec:{run.test_run_id}", ttl_seconds=10)
+    assert tok is not None
+    cache.release_lock(f"lock:test_run_exec:{run.test_run_id}", tok)
+
+
+def test_orchestrate_multi_engine_cancellation_and_repeated_calls(api_db_session: Session):
+    _reset_cache()
+    user, _, _, _, _, run = _seed_orchestration_graph(api_db_session, run_status="running", suffix="multi_c")
+    pw = _StubEngine(EngineType.PLAYWRIGHT)
+    locust = _StubEngine(EngineType.LOCUST)
+    orch = ExecutionOrchestrationService(ExecutionManager([pw, locust]))
+
+    first = orch.cancel_test_run(api_db_session, test_run_id=run.test_run_id, current_user=user)
+    assert first.run_status == "cancelled"
+    assert first.already_cancelled is False
+    assert first.engine_cancel_results == {EngineType.PLAYWRIGHT: True, EngineType.LOCUST: True}
+    assert run.test_run_id in pw.cancelled_run_ids
+    assert run.test_run_id in locust.cancelled_run_ids
+
+    second = orch.cancel_test_run(api_db_session, test_run_id=run.test_run_id, current_user=user)
+    assert second.run_status == "cancelled"
+    assert second.already_cancelled is True
+

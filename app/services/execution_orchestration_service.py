@@ -4,6 +4,7 @@ import concurrent.futures
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import threading
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence
 import uuid
 from pydantic import ValidationError
@@ -106,8 +107,11 @@ def _safe_rollback(db: Session) -> None:
 
 
 def _derive_error_category(exc: BaseException) -> str:
-    if isinstance(exc, EngineExecutionFailedError) and exc.error_code == "EXECUTION_TIMEOUT":
-        return "timeout"
+    if isinstance(exc, EngineExecutionFailedError):
+        if exc.error_code == "EXECUTION_TIMEOUT_CLEANUP_PENDING":
+            return "timeout_cleanup_pending"
+        if exc.error_code == "EXECUTION_TIMEOUT":
+            return "timeout"
     if isinstance(exc, ExecutionCancelledError):
         return "cancelled"
     if isinstance(exc, EngineUnavailableError):
@@ -139,10 +143,60 @@ class ExecutionOrchestrationService:
 
     def __init__(self, execution_manager: ExecutionManager) -> None:
         self._execution_manager = execution_manager
+        self._state_lock = threading.Lock()
+        self._lingering_futures: Dict[uuid.UUID, concurrent.futures.Future] = {}
 
     @property
     def execution_manager(self) -> ExecutionManager:
         return self._execution_manager
+
+    def active_timed_out_run_ids(self) -> List[uuid.UUID]:
+        """Return test_run_ids whose timed-out execution thread has not yet exited."""
+        with self._state_lock:
+            return [rid for rid, fut in self._lingering_futures.items() if not fut.done()]
+
+    @staticmethod
+    def _await_future_cleanup(future: concurrent.futures.Future, grace_seconds: float) -> bool:
+        """Wait a bounded grace period for a cancelled engine execution thread to exit cleanly."""
+        if future.done():
+            return True
+        if grace_seconds <= 0:
+            return False
+        try:
+            future.result(timeout=float(grace_seconds))
+            return True
+        except concurrent.futures.TimeoutError:
+            return future.done()
+        except Exception:
+            # Engine exited with an exception after cancellation was requested
+            return True
+
+    def _track_lingering_timeout_future(
+        self,
+        *,
+        test_run_id: uuid.UUID,
+        execution_id: str,
+        future: concurrent.futures.Future,
+        lock_key: str,
+        lock_token: Optional[str],
+    ) -> None:
+        """Track a timed-out execution thread until it exits and release its dispatch lock then."""
+        with self._state_lock:
+            self._lingering_futures[test_run_id] = future
+
+        def _on_done(_fut: concurrent.futures.Future) -> None:
+            with self._state_lock:
+                if self._lingering_futures.get(test_run_id) is _fut:
+                    self._lingering_futures.pop(test_run_id, None)
+            if lock_token is not None:
+                get_cache_backend().release_lock(lock_key, lock_token)
+            logger.info(
+                "orchestration_timed_out_worker_exited",
+                test_run_id=str(test_run_id),
+                execution_id=execution_id,
+            )
+
+        future.add_done_callback(_on_done)
 
     @staticmethod
     def _load_authorized_run(
@@ -354,6 +408,7 @@ class ExecutionOrchestrationService:
         evidence_store: Optional[EvidenceStore] = None,
         fail_fast: bool = False,
         execution_timeout_seconds: Optional[float] = None,
+        timeout_cleanup_grace_seconds: float = 5.0,
         on_duplicate: Literal["ignore", "raise"] = "ignore",
         allow_cancelled_evidence: bool = False,
         strict_task_references: bool = False,
@@ -433,18 +488,59 @@ class ExecutionOrchestrationService:
                 task_count=len(request.tasks),
             )
 
-            # 7. Execute engines (with optional bounded orchestration timeout)
+            # 7. Execute engines (with optional bounded orchestration timeout & verified cleanup)
             if execution_timeout_seconds is not None and execution_timeout_seconds > 0:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    future = pool.submit(self._execution_manager.execute, request)
-                    try:
-                        exec_result = future.result(timeout=float(execution_timeout_seconds))
-                    except concurrent.futures.TimeoutError as exc:
-                        self._execution_manager.cancel(test_run_id, engine_types=required_engines)
+                grace_seconds = max(0.0, float(timeout_cleanup_grace_seconds))
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                future = pool.submit(self._execution_manager.execute, request)
+                try:
+                    exec_result = future.result(timeout=float(execution_timeout_seconds))
+                except concurrent.futures.TimeoutError as exc:
+                    cancel_results = self._execution_manager.cancel(test_run_id, engine_types=required_engines)
+                    logger.warning(
+                        "orchestration_timeout_cancel_requested",
+                        test_run_id=str(test_run_id),
+                        execution_id=execution_id,
+                        timeout_seconds=float(execution_timeout_seconds),
+                        cleanup_grace_seconds=grace_seconds,
+                        cancel_results={k.value: v for k, v in cancel_results.items()},
+                    )
+                    worker_cleaned_up = self._await_future_cleanup(future, grace_seconds)
+                    if not worker_cleaned_up:
+                        self._track_lingering_timeout_future(
+                            test_run_id=test_run_id,
+                            execution_id=execution_id,
+                            future=future,
+                            lock_key=lock_key,
+                            lock_token=lock_token,
+                        )
+                        lock_token = None  # Released when lingering thread exits
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        log_audit_event(
+                            "TEST_RUN_TIMEOUT_CLEANUP_PENDING",
+                            actor_id=str(current_user.user_id) if current_user else "system",
+                            resource_type="test_run",
+                            resource_id=str(test_run_id),
+                            outcome="partial",
+                            metadata={
+                                "execution_id": execution_id,
+                                "timeout_seconds": float(execution_timeout_seconds),
+                                "worker_cleaned_up": False,
+                            },
+                        )
                         raise EngineExecutionFailedError(
-                            f"Execution orchestration exceeded timeout of {execution_timeout_seconds}s.",
-                            error_code="EXECUTION_TIMEOUT",
+                            f"Execution orchestration exceeded timeout of {execution_timeout_seconds}s; "
+                            f"worker did not terminate within {grace_seconds}s cleanup grace period.",
+                            error_code="EXECUTION_TIMEOUT_CLEANUP_PENDING",
                         ) from exc
+
+                    pool.shutdown(wait=False)
+                    raise EngineExecutionFailedError(
+                        f"Execution orchestration exceeded timeout of {execution_timeout_seconds}s.",
+                        error_code="EXECUTION_TIMEOUT",
+                    ) from exc
+                else:
+                    pool.shutdown(wait=False)
             else:
                 exec_result = self._execution_manager.execute(request)
 
@@ -552,14 +648,22 @@ class ExecutionOrchestrationService:
             duration_ms = round(max(0.0, (now - started_at).total_seconds() * 1000.0), 3)
 
             # Avoid transitioning state on rejected duplicate/invalid-state/auth/missing-run errors
-            skip_mark_failed = isinstance(exc, (NotFoundError, ConflictError)) or (
-                isinstance(exc, AppError) and exc.code in {
-                    "INSUFFICIENT_PERMISSIONS",
-                    "FORBIDDEN_PROJECT_ACCESS",
-                    "TEST_RUN_ALREADY_RUNNING",
-                    "INVALID_RUN_STATE",
-                    "TEST_RUN_CANCELLED",
-                }
+            # or when a timed-out engine worker is still active beyond the cleanup grace period.
+            skip_mark_failed = (
+                isinstance(exc, (NotFoundError, ConflictError))
+                or (
+                    isinstance(exc, EngineExecutionFailedError)
+                    and exc.error_code == "EXECUTION_TIMEOUT_CLEANUP_PENDING"
+                )
+                or (
+                    isinstance(exc, AppError) and exc.code in {
+                        "INSUFFICIENT_PERMISSIONS",
+                        "FORBIDDEN_PROJECT_ACCESS",
+                        "TEST_RUN_ALREADY_RUNNING",
+                        "INVALID_RUN_STATE",
+                        "TEST_RUN_CANCELLED",
+                    }
+                )
             )
             if not skip_mark_failed:
                 self._mark_run_failed_if_active(db, test_run_id, now)

@@ -208,7 +208,9 @@ Because local filesystem unlinks and PostgreSQL transactions cannot share a sing
 
 ### Cancellation, Timeout & Observability
 - **`cancel_test_run()`**: Marks `TestRun.status = "cancelled"` in PostgreSQL *before* calling `ExecutionManager.cancel()`, ensuring concurrent workers returning late non-cancelled results hit the stale-result guard (`TEST_RUN_CANCELLED`) and cannot overwrite a cancelled run.
-- **Timeout Handling**: Optional `execution_timeout_seconds` runs `ExecutionManager.execute()` with a bounded future wait, invokes `ExecutionManager.cancel()` on timeout, marks active runs `failed`, and raises `EngineExecutionFailedError("EXECUTION_TIMEOUT")`.
+- **Timeout Handling & Worker Cleanup Hardening (Phase 4.2.1)**: Optional `execution_timeout_seconds` runs `ExecutionManager.execute()` on a managed single-worker executor without blocking in `shutdown(wait=True)`. On timeout, it calls `ExecutionManager.cancel()`, waits up to `timeout_cleanup_grace_seconds` (default `5.0s`) for the thread to exit, and distinguishes outcomes:
+  - **Clean exit (`EXECUTION_TIMEOUT`)**: worker exited within grace period; `TestRun.status` transitions to `failed` and the dispatch lock is released.
+  - **Lingering thread (`EXECUTION_TIMEOUT_CLEANUP_PENDING`)**: Python threads cannot be force-killed safely; `TestRun.status` remains `running` (never falsely marked `failed` while silently active), the dispatch lock remains held, and the future is tracked in `active_timed_out_run_ids()` until its `done_callback` releases the lock on exit.
 - **Structured Telemetry**: Propagates `test_run_id`, `execution_id`, `correlation_id` (via `correlation_id_ctx`), `engines`, `duration_ms`, `final_status`, `run_status`, and `error_category` through `structlog` and audit logs with `sanitize_text_secrets()`.
 - **Remaining Limitations**: Celery `execute_test_run_task()` wiring, AI defect/root-cause analysis, report generation, and distributed multi-node execution remain deferred to subsequent phases.
 

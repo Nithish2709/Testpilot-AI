@@ -177,7 +177,10 @@ def test_locust_runner_captures_failed_requests_and_assertion_failures(monkeypat
     assert any(o.status == StepStatus.PASSED for o in result.step_outcomes)
 
 
-def test_locust_runner_cancellation_stops_before_full_duration():
+def test_locust_runner_cancellation_stops_before_full_duration(tmp_path: Path, monkeypatch):
+    ready_flag = tmp_path / "locust_worker_ready.flag"
+    monkeypatch.setenv("TESTPILOT_READY_FLAG", str(ready_flag))
+
     engine = LocustExecutionEngine(worker_entrypoint=HARNESS_PATH, grace_period_seconds=8.0)
     run_id = uuid.uuid4()
 
@@ -192,16 +195,17 @@ def test_locust_runner_cancellation_stops_before_full_duration():
 
     cancelled_flag = {"done": False}
 
-    def _cancel_shortly():
-        # Wait until worker is actively tracked in parent engine
-        for _ in range(200):
-            if run_id in engine.active_run_ids():
-                time.sleep(0.5)
+    def _cancel_after_worker_ready():
+        # Wait until the child process finishes importing gevent/locust before triggering graceful cancel,
+        # so the grace window measures shutdown rather than Python/gevent import latency under CPU load.
+        for _ in range(300):
+            if ready_flag.exists() and run_id in engine.active_run_ids():
+                time.sleep(0.3)
                 cancelled_flag["done"] = engine.cancel(run_id)
                 return
             time.sleep(0.05)
 
-    t = threading.Thread(target=_cancel_shortly, daemon=True)
+    t = threading.Thread(target=_cancel_after_worker_ready, daemon=True)
     t.start()
     result = engine.execute(
         test_run_id=run_id,
