@@ -10,6 +10,7 @@ from app.api.deps import (
     enforce_rate_limit,
     get_current_user,
     get_db_session,
+    get_execution_orchestration_service,
     get_idempotency_key,
     store_idempotent_result,
 )
@@ -110,8 +111,14 @@ def cancel_test_run(
     test_run_id: uuid.UUID,
     db: Session = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
+    orchestration_service=Depends(get_execution_orchestration_service),
 ):
-    run = TestRunService.cancel_run(db, test_run_id, current_user)
+    run = TestRunService.cancel_run(
+        db,
+        test_run_id,
+        current_user,
+        orchestration_service=orchestration_service,
+    )
     return ApiResponse(message="Test run cancelled successfully", data=TestRunOut.model_validate(run))
 
 

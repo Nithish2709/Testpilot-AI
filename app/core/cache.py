@@ -4,8 +4,25 @@ import json
 import threading
 import time
 from typing import Any, Dict, Optional, Tuple
+import uuid
 import redis
 from app.core.config import get_settings
+
+_LUA_RELEASE_LOCK = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+else
+    return 0
+end
+"""
+
+_LUA_RENEW_LOCK = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('EXPIRE', KEYS[1], ARGV[2])
+else
+    return 0
+end
+"""
 
 
 class CacheBackend:
@@ -90,12 +107,13 @@ class CacheBackend:
             self._memory.pop(key, None)
 
     def acquire_lock(self, key: str, ttl_seconds: int = 300) -> Optional[str]:
-        """Acquire a short-lived exclusive lock token (Redis NX EX or in-memory fallback)."""
-        token = f"{time.time():.6f}:{id(self)}"
+        """Acquire a short-lived exclusive lock with a globally unique ownership token."""
+        token = f"{time.time():.6f}:{uuid.uuid4().hex}"
+        ttl = max(1, int(ttl_seconds))
         client = self._get_redis()
         if client is not None:
             try:
-                acquired = client.set(key, token, nx=True, ex=max(1, int(ttl_seconds)))
+                acquired = client.set(key, token, nx=True, ex=ttl)
                 return token if acquired else None
             except Exception:
                 self._redis_available = False
@@ -105,24 +123,69 @@ class CacheBackend:
             self._purge_expired(key)
             if key in self._memory:
                 return None
-            self._memory[key] = (token, now + max(1, int(ttl_seconds)))
+            self._memory[key] = (token, now + ttl)
             return token
 
-    def release_lock(self, key: str, token: str) -> None:
-        """Release lock only if held by the matching token."""
+    def get_lock_owner(self, key: str) -> Optional[str]:
+        """Return the current lock owner token if the lock exists and is unexpired."""
+        return self.get(key)
+
+    def get_lock_ttl(self, key: str) -> Optional[int]:
+        """Return remaining TTL in seconds for a lock key, or None if missing/no expiry."""
         client = self._get_redis()
         if client is not None:
             try:
-                if client.get(key) == token:
-                    client.delete(key)
-                return
+                ttl = client.ttl(key)
+                if ttl is None or ttl < 0:
+                    return None
+                return int(ttl)
             except Exception:
                 self._redis_available = False
 
         with self._lock:
+            self._purge_expired(key)
+            item = self._memory.get(key)
+            if item is None or item[1] is None:
+                return None
+            return max(0, int(item[1] - time.time()))
+
+    def renew_lock(self, key: str, token: str, ttl_seconds: int = 300) -> bool:
+        """Atomically extend a lock's TTL only if still owned by token."""
+        ttl = max(1, int(ttl_seconds))
+        client = self._get_redis()
+        if client is not None:
+            try:
+                renewed = client.eval(_LUA_RENEW_LOCK, 1, key, token, str(ttl))
+                return bool(renewed)
+            except Exception:
+                self._redis_available = False
+
+        now = time.time()
+        with self._lock:
+            self._purge_expired(key)
+            item = self._memory.get(key)
+            if item and item[0] == token:
+                self._memory[key] = (token, now + ttl)
+                return True
+            return False
+
+    def release_lock(self, key: str, token: str) -> bool:
+        """Atomically release a lock only if held by the matching ownership token."""
+        client = self._get_redis()
+        if client is not None:
+            try:
+                deleted = client.eval(_LUA_RELEASE_LOCK, 1, key, token)
+                return bool(deleted)
+            except Exception:
+                self._redis_available = False
+
+        with self._lock:
+            self._purge_expired(key)
             item = self._memory.get(key)
             if item and item[0] == token:
                 self._memory.pop(key, None)
+                return True
+            return False
 
     def incr_with_window(self, key: str, window_seconds: int) -> Tuple[int, int]:
         """Atomically increment a counter within a fixed window. Returns (count, ttl_remaining)."""
@@ -208,10 +271,13 @@ class JobStore:
     def get_active_job(self, job_type: str, resource_id: str) -> Optional[str]:
         return self.cache.get(f"active_job:{job_type}:{resource_id}")
 
-    def clear_active_job(self, job_type: str, resource_id: str, job_id: Optional[str] = None) -> None:
+    def clear_active_job(self, job_type: str, resource_id: str, job_id: Optional[str] = None) -> bool:
+        """Atomically clear active job reference (ownership-aware when job_id is supplied)."""
         key = f"active_job:{job_type}:{resource_id}"
-        if job_id is None or self.cache.get(key) == job_id:
+        if job_id is None:
             self.cache.delete(key)
+            return True
+        return self.cache.release_lock(key, job_id)
 
 
 _cache_backend = CacheBackend()

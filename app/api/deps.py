@@ -34,6 +34,24 @@ def get_evidence_store() -> EvidenceStore:
     return LocalEvidenceStore(root_dir=root)
 
 
+_orchestration_service_singleton = None
+
+
+def get_execution_orchestration_service():
+    """
+    Lazily return the shared ExecutionOrchestrationService for API cancellation wiring.
+
+    Overridable via app.dependency_overrides in tests. Does not eagerly import Locust or
+    Playwright during FastAPI startup.
+    """
+    global _orchestration_service_singleton
+    if _orchestration_service_singleton is None:
+        from app.workers.tasks import _build_default_orchestration_service
+
+        _orchestration_service_singleton = _build_default_orchestration_service()
+    return _orchestration_service_singleton
+
+
 def enforce_rate_limit(request: Request) -> None:
     """Apply shared Redis-backed rate limit per client IP/identity."""
     settings = get_settings()

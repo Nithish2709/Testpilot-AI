@@ -234,5 +234,34 @@ Because local filesystem unlinks and PostgreSQL transactions cannot share a sing
 - **Cancellation**: `TestRunService.cancel_run()` is idempotent on already-cancelled runs, persists `TestRun.status = "cancelled"`, synchronizes the active `JobStore` record to `cancelled`, and delegates to `ExecutionOrchestrationService.cancel_test_run()` when provided. Queued tasks check `run.status == "cancelled"` before starting engines.
 - **Known Limitations**: Horizontal multi-node Celery execution is not verified in this workspace (in-memory `CacheBackend` fallback is single-process; production deployments require Redis). AI defect analysis, report generation, and frontend UI remain deferred.
 
+---
+
+## 10. Execution Lifecycle Recovery and Reconciliation (Phase 4.4)
+
+### Reconciliation Architecture (`app/services/execution_reconciliation_service.py`)
+`ExecutionReconciliationService` detects and classifies inconsistencies across `TestRun` (PostgreSQL), `JobStore` (Redis/in-memory), ownership-aware execution locks (`lock:test_run_exec:<test_run_id>`), optional Celery task state lookup, and active in-process lingering timeout futures without introducing any new database tables or job systems.
+
+### Decision Rules & Worker Crash Recovery
+- **`stale_execution_lock` (safe repair)**: Releases leftover lock using the exact observed ownership token (`CacheBackend.release_lock`) when `TestRun` is terminal and no lingering future is active.
+- **`run_cancelled_job_active` (safe repair)**: Preserves `cancelled` `TestRun`, syncs `JobStore` to `cancelled`, clears active job pointer.
+- **`results_persisted_job_stale` (safe repair)**: Preserves terminal (`completed`/`failed`) `TestRun` and persisted `TestResult` records; syncs `JobStore` to match and clears active job pointer.
+- **`job_failed_run_running` (safe repair)**: Marks `TestRun` as `failed` and clears active job pointer when no active lock or lingering worker exists.
+- **`celery_task_failed` (conditional)**: If no active lock/lingering worker holds the run, marks `TestRun` and `JobStore` as `failed` (`error_category="celery_worker_failure"`) with secret-redacted diagnostics. Otherwise marked `manual_investigation` (`active_lock_protected`).
+- **`job_queued_never_submitted` (safe repair)**: Marks both `JobStore` and `TestRun` as `failed` (`error_category="dispatch_missing"`) only when submission is confirmed missing and age exceeds `queued_submission_grace_seconds` (default `120s`).
+- **`abandoned_running_run` (safe repair)**: Marks `TestRun` and `JobStore` as `failed` (`error_category="worker_crash_abandoned"`) when no lock or lingering future exists and elapsed time exceeds `abandoned_run_grace_seconds` (default `600s`). Preserves any already-persisted `TestResult` rows and never blindly restarts an uncertain execution.
+- **`job_running_run_queued` (manual investigation)**: Flagged without automatic mutation because a worker may be mid-transition.
+
+### Ownership-Aware Locking (`app/core/cache.py`)
+- `acquire_lock()` generates globally unique tokens (`<timestamp>:<uuid4.hex>`).
+- `release_lock()` and `renew_lock()` execute atomic Redis Lua compare-and-delete / compare-and-expire scripts (returning `bool`) so a stale worker can never release or extend a newer worker's lock.
+- `get_lock_owner()` and `get_lock_ttl()` expose read-only lock diagnostics; `JobStore.clear_active_job()` uses atomic ownership-aware release when `job_id` is supplied.
+
+### Cancellation API Wiring (`app/api/deps.py`, `app/api/v1/test_runs_reports.py`)
+- `POST /api/v1/test-runs/{test_run_id}/cancel` now injects a lazy singleton `ExecutionOrchestrationService` via `Depends(get_execution_orchestration_service)` into `TestRunService.cancel_run(...)`, ensuring running cancellations reach `ExecutionOrchestrationService.cancel_test_run()` and target engine workers without eagerly importing Locust or Playwright during FastAPI startup.
+
+### Maintenance Interface & Known Limitations
+- Supports `reconcile_test_run(...)` and bounded `reconcile_batch(..., limit=50, dry_run=False)` with per-record exception isolation and structured `ReconciliationSummary` counts (`inspected`, `repaired`, `skipped`, `failed`, `manual_investigation`).
+- **Known Limitations**: Celery Beat scheduling is intentionally not configured in Phase 4.4. Cross-node crash recovery guarantees depend on shared Redis backing and live Celery result-backend inspection; in-memory fallback only covers single-process execution.
+
 
 
