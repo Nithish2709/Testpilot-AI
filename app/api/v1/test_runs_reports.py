@@ -21,6 +21,7 @@ from app.schemas.execution_reports import (
     DefectOut,
     PerformanceMetricOut,
     ReportCreateRequest,
+    ReportIntelligenceOut,
     ReportOut,
     TestResultOut,
     TestRunCreate,
@@ -28,6 +29,7 @@ from app.schemas.execution_reports import (
     TestRunResultsOut,
 )
 from app.services.platform_service import ReportService, TestRunService
+from app.services.report_intelligence_service import ReportIntelligenceService
 
 router = APIRouter(tags=["Test Runs & Reports"], dependencies=[Depends(enforce_rate_limit)])
 
@@ -161,7 +163,15 @@ def create_report(
     if cached:
         return JSONResponse(status_code=cached["status_code"], content=cached["body"])
 
-    job_id = ReportService.enqueue_generation(db, test_run_id, payload.report_type, current_user)
+    job_id = ReportService.enqueue_generation(
+        db,
+        test_run_id,
+        payload.report_type,
+        current_user,
+        baseline_run_id=payload.baseline_run_id,
+        bottleneck_thresholds=payload.bottleneck_thresholds.model_dump() if payload.bottleneck_thresholds else None,
+        regression_thresholds=payload.regression_thresholds.model_dump() if payload.regression_thresholds else None,
+    )
     data = JobAcceptedData(
         job_id=job_id,
         status="queued",
@@ -206,3 +216,24 @@ def get_report(
 ):
     rep = ReportService.get_report_or_403(db, report_id, current_user)
     return ApiResponse(message="Report retrieved successfully", data=ReportOut.model_validate(rep))
+
+
+@router.get(
+    "/reports/{report_id}/intelligence",
+    response_model=ApiResponse[ReportIntelligenceOut],
+    summary="Retrieve deterministic execution analytics, bottlenecks, and optional baseline comparison for a report",
+)
+def get_report_intelligence(
+    report_id: uuid.UUID,
+    baseline_run_id: Optional[uuid.UUID] = Query(default=None),
+    db: Session = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+):
+    rep = ReportService.get_report_or_403(db, report_id, current_user)
+    intelligence = ReportIntelligenceService.build_intelligence(
+        db,
+        test_run_id=rep.test_run_id,
+        current_user=current_user,
+        baseline_run_id=baseline_run_id,
+    )
+    return ApiResponse(message="Report intelligence retrieved successfully", data=intelligence)

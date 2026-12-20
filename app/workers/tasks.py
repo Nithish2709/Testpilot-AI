@@ -453,9 +453,15 @@ def generate_report_task(
     job_id: str,
     test_run_id: str,
     report_type: str,
+    baseline_run_id: Optional[str] = None,
+    bottleneck_thresholds: Optional[Dict[str, Any]] = None,
+    regression_thresholds: Optional[Dict[str, Any]] = None,
     session_override: Optional[Session] = None,
 ) -> Dict[str, Any]:
-    """Generate a test run report via LangGraph Result Analyzer + Report Generator + deterministic exporter."""
+    """Generate a test run report combining deterministic execution intelligence with optional AI narrative."""
+    from app.schemas.analytics import BottleneckThresholds, RegressionThresholds
+    from app.services.report_intelligence_service import ReportIntelligenceService
+
     _update_job(job_id, "report_generation", "running", resource_id=test_run_id)
 
     def _process(db: Session) -> Dict[str, Any]:
@@ -464,10 +470,25 @@ def generate_report_task(
             _update_job(job_id, "report_generation", "failed", resource_id=test_run_id, error="Test run not found.")
             return {"status": "failed"}
 
+        base_uuid = uuid.UUID(baseline_run_id) if baseline_run_id else None
+        bn_cfg = BottleneckThresholds(**bottleneck_thresholds) if bottleneck_thresholds else None
+        rg_cfg = RegressionThresholds(**regression_thresholds) if regression_thresholds else None
+
+        # Compute deterministic intelligence FIRST so AI never invents or alters metrics
+        intelligence = ReportIntelligenceService.build_intelligence_for_worker(
+            db,
+            run=run,
+            baseline_run_id=base_uuid,
+            bottleneck_thresholds=bn_cfg,
+            regression_thresholds=rg_cfg,
+        )
+        intelligence_dict = intelligence.model_dump(mode="json")
+
         storage_path = f"reports/{test_run_id}/report_{job_id[:8]}.{report_type}"
         rep: Report = ReportRepository.create(db, run.test_run_id, report_type, storage_path)
         graph = build_reporting_graph()
         ai_meta: Dict[str, Any] = {}
+        narrative_status = "skipped"
         try:
             state = _run_async(
                 graph.ainvoke(
@@ -476,21 +497,33 @@ def generate_report_task(
                             "test_run_id": test_run_id,
                             "status": run.status,
                             "configuration": run.configuration_snapshot,
+                            "intelligence": intelligence_dict,
                         },
                         "agent_traces": [],
                         "errors": [],
                     }
                 )
             )
-            ai_meta = {"agent_traces": state.get("agent_traces", []), "errors": state.get("errors", [])}
+            if state.get("errors"):
+                narrative_status = "failed"
+            else:
+                narrative_status = "completed"
+            ai_meta = {
+                "agent_traces": state.get("agent_traces", []),
+                "errors": state.get("errors", []),
+            }
         except Exception:
-            ai_meta = {"note": "Deterministic report metadata stored; AI narrative skipped."}
+            narrative_status = "skipped"
+            ai_meta = {"note": "Deterministic report intelligence stored; AI narrative skipped."}
 
+        intelligence_dict["ai_narrative_status"] = narrative_status
         payload = {
             "report_id": str(rep.report_id),
             "test_run_id": test_run_id,
+            "baseline_run_id": baseline_run_id,
             "report_type": report_type,
             "storage_path": storage_path,
+            "intelligence": intelligence_dict,
             **ai_meta,
         }
         _update_job(job_id, "report_generation", "completed", resource_id=str(rep.report_id), result=payload)

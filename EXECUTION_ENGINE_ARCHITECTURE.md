@@ -406,5 +406,27 @@ All endpoints require JWT authentication and enforce project ownership via `Test
 - Comparisons operate on run-level summary metrics (per-endpoint and per-workflow historical diffing can be added later without changing this contract).
 - AI-based root-cause regression analysis, report generation, and frontend dashboards remain out of scope in Phase 4.10.
 
+---
+
+## 17. Execution Intelligence & Report Integration (Phase 4.11)
+
+### Architecture (`app/services/report_intelligence_service.py`, `app/workers/tasks.py`)
+`ReportIntelligenceService` composes existing deterministic services without duplicating calculations or adding database migrations:
+- `ExecutionAnalyticsService` (`get_summary`, `get_workflow_analytics`, `get_endpoint_analytics`, `detect_bottlenecks`)
+- `ExecutionComparisonService` (`compare_runs`, when optional `baseline_run_id` is supplied)
+
+### AI vs. Deterministic Responsibilities
+- **Deterministic first:** `generate_report_task` computes `ReportIntelligenceOut` before invoking `build_reporting_graph()`. Calculated metrics, bottlenecks, and regressions are passed as read-only structured input; AI cannot invent metrics or mutate calculated values.
+- **Graceful AI failure:** If the AI reporting graph fails or errors, `ai_narrative_status` is set to `"skipped"`/`"failed"` while the complete deterministic intelligence bundle is still persisted in the job result.
+- **Backward compatibility:** The existing `Report` SQLAlchemy table and `ReportOut` DTO are completely unchanged; legacy reports remain valid and can be queried via `GET /api/v1/reports/{report_id}/intelligence`.
+
+### API Changes (`app/api/v1/test_runs_reports.py`, `app/schemas/execution_reports.py`)
+- `POST /api/v1/test-runs/{test_run_id}/reports` — `ReportCreateRequest` now accepts optional `baseline_run_id`, `bottleneck_thresholds`, and `regression_thresholds`. Cross-project baselines are rejected with `422 CROSS_PROJECT_COMPARISON` before enqueueing.
+- `GET /api/v1/reports/{report_id}/intelligence` — Authenticated, ownership-protected endpoint returning `ReportIntelligenceOut` (supports optional `baseline_run_id` query parameter).
+
+### Known Limitations
+- Report storage metadata (`storage_path`) remains unchanged; intelligence bundles are returned dynamically from persisted execution rows and included inside the `generate_report_task` `JobStore` output.
+- No frontend report viewer or external PDF/HTML rendering engine was added in Phase 4.11.
+
 
 

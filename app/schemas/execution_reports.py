@@ -149,8 +149,39 @@ class TestRunResultsOut(BaseModel):
 
 # --- Reports ---
 
+from app.schemas.analytics import (
+    BottleneckAnalysisOut,
+    BottleneckThresholds,
+    EndpointAnalyticsItemOut,
+    ExecutionComparisonOut,
+    ExecutionSummaryAnalyticsOut,
+    RegressionFindingOut,
+    RegressionThresholds,
+    WorkflowAnalyticsItemOut,
+)
+
+
 class ReportCreateRequest(BaseModel):
     report_type: Literal["html", "pdf", "json", "summary"] = "html"
+    baseline_run_id: Optional[uuid.UUID] = None
+    bottleneck_thresholds: Optional[BottleneckThresholds] = None
+    regression_thresholds: Optional[RegressionThresholds] = None
+
+
+class ReportIntelligenceOut(BaseModel):
+    """Deterministic execution intelligence section attached to generated reports (Phase 4.11)."""
+
+    test_run_id: uuid.UUID
+    baseline_run_id: Optional[uuid.UUID] = None
+    execution_summary: ExecutionSummaryAnalyticsOut
+    workflows: List[WorkflowAnalyticsItemOut] = Field(default_factory=list)
+    endpoints: List[EndpointAnalyticsItemOut] = Field(default_factory=list)
+    endpoint_attribution_available: bool = False
+    bottlenecks: BottleneckAnalysisOut
+    comparison: Optional[ExecutionComparisonOut] = None
+    regressions: List[RegressionFindingOut] = Field(default_factory=list)
+    data_warnings: List[str] = Field(default_factory=list)
+    ai_narrative_status: Literal["completed", "skipped", "failed", "not_requested"] = "not_requested"
 
 
 class ReportOut(BaseModel):

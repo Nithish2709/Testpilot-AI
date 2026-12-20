@@ -355,14 +355,40 @@ class TestRunService:
 
 class ReportService:
     @staticmethod
-    def enqueue_generation(db: Session, test_run_id: uuid.UUID, report_type: str, current_user: User) -> str:
+    def enqueue_generation(
+        db: Session,
+        test_run_id: uuid.UUID,
+        report_type: str,
+        current_user: User,
+        *,
+        baseline_run_id: Optional[uuid.UUID] = None,
+        bottleneck_thresholds: Optional[dict] = None,
+        regression_thresholds: Optional[dict] = None,
+    ) -> str:
         ensure_writer(current_user)
         run = TestRunService.get_run_or_403(db, test_run_id, current_user)
+        if baseline_run_id is not None:
+            baseline_run = TestRunService.get_run_or_403(db, baseline_run_id, current_user)
+            if baseline_run.project_id != run.project_id:
+                raise ValidationDomainError(
+                    code="CROSS_PROJECT_COMPARISON",
+                    message="Baseline test run must belong to the same project.",
+                )
+        task_kwargs = {
+            "test_run_id": str(run.test_run_id),
+            "report_type": report_type,
+        }
+        if baseline_run_id is not None:
+            task_kwargs["baseline_run_id"] = str(baseline_run_id)
+        if bottleneck_thresholds is not None:
+            task_kwargs["bottleneck_thresholds"] = bottleneck_thresholds
+        if regression_thresholds is not None:
+            task_kwargs["regression_thresholds"] = regression_thresholds
         job_id = enqueue_async_job(
             job_type="report_generation",
             celery_task=generate_report_task,
             resource_id=str(run.test_run_id),
-            task_kwargs={"test_run_id": str(run.test_run_id), "report_type": report_type},
+            task_kwargs=task_kwargs,
         )
         return job_id
 
