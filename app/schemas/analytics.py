@@ -117,3 +117,76 @@ class BottleneckAnalysisOut(BaseModel):
     total_bottlenecks: int
     items: List[BottleneckItemOut] = Field(default_factory=list)
     insufficient_data_metrics: List[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4.10: Historical Execution Comparison & Regression Detection Contracts
+# ---------------------------------------------------------------------------
+
+class RegressionThresholds(BaseModel):
+    """Configurable deterministic thresholds for comparing a current run against a baseline."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    response_time_increase_percent: float = Field(default=10.0, ge=0.0)
+    p95_increase_percent: float = Field(default=10.0, ge=0.0)
+    failure_rate_increase_percent: float = Field(default=1.0, ge=0.0)
+    throughput_decrease_percent: float = Field(default=10.0, ge=0.0, le=100.0)
+    functional_failure_increase_count: int = Field(default=0, ge=0)
+
+
+class MetricComparisonOut(BaseModel):
+    """Comparison outcome for a single canonical metric between baseline and current TestRuns."""
+
+    metric_name: str
+    unit: str
+    baseline_value: Optional[float] = None
+    current_value: Optional[float] = None
+    absolute_diff: Optional[float] = None
+    percentage_diff: Optional[float] = None
+    direction: Literal["increased", "decreased", "unchanged", "unavailable"]
+    classification: Literal["regression", "improvement", "unchanged", "insufficient_data"]
+    sufficient_data: bool
+    threshold: Optional[float] = None
+    note: Optional[str] = None
+
+
+class RegressionFindingOut(BaseModel):
+    """Evidence-based regression finding derived solely from observed baseline/current deltas."""
+
+    metric_name: str
+    unit: str
+    baseline_value: float
+    current_value: float
+    absolute_diff: float
+    percentage_diff: Optional[float] = None
+    classification: Literal["regression"] = "regression"
+    severity: Literal["low", "medium", "high", "critical"]
+    threshold: float
+    explanation: str
+
+
+class ComparisonSummaryOut(BaseModel):
+    """Aggregate counts across all compared metrics."""
+
+    metrics_compared: int
+    regressions_count: int
+    improvements_count: int
+    unchanged_count: int
+    insufficient_data_count: int
+    overall_assessment: Literal["regressed", "improved", "stable", "insufficient_data"]
+
+
+class ExecutionComparisonOut(BaseModel):
+    """Complete deterministic comparison between two TestRuns belonging to the same project."""
+
+    baseline_run_id: uuid.UUID
+    current_run_id: uuid.UUID
+    project_id: uuid.UUID
+    baseline_status: str
+    current_status: str
+    thresholds: RegressionThresholds
+    summary: ComparisonSummaryOut
+    metrics: List[MetricComparisonOut] = Field(default_factory=list)
+    regressions: List[RegressionFindingOut] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)

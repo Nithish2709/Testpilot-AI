@@ -380,5 +380,31 @@ All endpoints require JWT authentication and enforce project ownership via `Test
 - Current `locust_worker.py` emits run-level summary metrics unless per-endpoint labels are persisted; when endpoint labels are absent, `/analytics/endpoints` honestly returns an empty list with an explanatory message.
 - AI defect analysis, AI recommendations, report generation, and frontend dashboards remain out of scope in Phase 4.9.
 
+---
+
+## 16. Historical Execution Comparison & Regression Detection (Phase 4.10)
+
+### Architecture (`app/services/execution_comparison_service.py`, `app/schemas/analytics.py`)
+`ExecutionComparisonService` compares two existing `TestRun`s in the same project directly on top of Phase 4.9's `ExecutionAnalyticsService.get_summary()` — inheriting metric deduplication, unit normalization (`s`/`us` → `ms`, `ratio` → `percent`), and observed-duration percentile fallbacks without duplicating extraction logic or modifying stored rows.
+
+### Comparison Rules & Regression Detection
+- **Project Ownership & Isolation**: Both runs are authorized via `TestRunService.get_run_or_403`, and `current_run.project_id != baseline_run.project_id` is rejected with `ValidationDomainError("CROSS_PROJECT_COMPARISON")`.
+- **Missing & Zero Baselines**: Missing metrics on either side stay `insufficient_data` (never zeroed). Zero baselines return `percentage_diff=None` to prevent division by zero.
+- **Polarity & Strict Thresholds (`RegressionThresholds`)**:
+  - Latency / duration (`avg`, `median`, `p95`, `p99`, `min`, `max`, `execution_duration_ms`): lower is better; percent delta (`default: response_time_increase_percent=10.0`, `p95_increase_percent=10.0`).
+  - Throughput (`requests_per_second`): higher is better; percent delta (`default: throughput_decrease_percent=10.0`).
+  - Failure / success rates (`request_failure_rate`, `request_success_rate`): percentage-point delta (`default: failure_rate_increase_percent=1.0`).
+  - Functional failures (`failed_requests`, `failed_steps`): count delta (`default: functional_failure_increase_count=0`).
+  - Neutral metrics (`total_requests`, `passed_steps`): delta reported without regression labeling.
+- **Evidence-Only Explanations**: Non-completed runs emit explicit `warnings`; findings describe only observed deltas and configured thresholds without claiming root cause.
+
+### API Endpoints (`app/api/v1/analytics.py`)
+- `GET /api/v1/test-runs/{test_run_id}/comparisons/{baseline_run_id}`
+- `GET /api/v1/test-runs/{test_run_id}/regressions/{baseline_run_id}` (supports optional `severity` filter and threshold query overrides)
+
+### Known Limitations
+- Comparisons operate on run-level summary metrics (per-endpoint and per-workflow historical diffing can be added later without changing this contract).
+- AI-based root-cause regression analysis, report generation, and frontend dashboards remain out of scope in Phase 4.10.
+
 
 

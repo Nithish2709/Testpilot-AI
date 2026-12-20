@@ -1,6 +1,6 @@
 """Execution analytics and deterministic bottleneck detection endpoints (Phase 4.9)."""
 
-from typing import Literal, Optional
+from typing import List, Literal, Optional
 import uuid
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
@@ -10,11 +10,15 @@ from app.schemas.analytics import (
     BottleneckAnalysisOut,
     BottleneckThresholds,
     EndpointAnalyticsItemOut,
+    ExecutionComparisonOut,
     ExecutionSummaryAnalyticsOut,
+    RegressionFindingOut,
+    RegressionThresholds,
     WorkflowAnalyticsItemOut,
 )
 from app.schemas.common import ApiResponse, PaginatedData, PaginationMeta
 from app.services.execution_analytics_service import ExecutionAnalyticsService
+from app.services.execution_comparison_service import ExecutionComparisonService
 
 router = APIRouter(tags=["Analytics"], dependencies=[Depends(enforce_rate_limit)])
 
@@ -107,3 +111,75 @@ def get_test_run_bottlenecks(
         db, test_run_id, current_user, thresholds=thresholds, severity_filter=severity
     )
     return ApiResponse(message="Bottleneck analysis completed successfully", data=analysis)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4.10: Historical Execution Comparison & Regression Detection Endpoints
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/test-runs/{test_run_id}/comparisons/{baseline_run_id}",
+    response_model=ApiResponse[ExecutionComparisonOut],
+    summary="Compare a TestRun against a baseline TestRun in the same project",
+)
+def compare_test_runs(
+    test_run_id: uuid.UUID,
+    baseline_run_id: uuid.UUID,
+    response_time_increase_percent: float = Query(default=10.0, ge=0.0),
+    p95_increase_percent: float = Query(default=10.0, ge=0.0),
+    failure_rate_increase_percent: float = Query(default=1.0, ge=0.0),
+    throughput_decrease_percent: float = Query(default=10.0, ge=0.0, le=100.0),
+    functional_failure_increase_count: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+):
+    thresholds = RegressionThresholds(
+        response_time_increase_percent=response_time_increase_percent,
+        p95_increase_percent=p95_increase_percent,
+        failure_rate_increase_percent=failure_rate_increase_percent,
+        throughput_decrease_percent=throughput_decrease_percent,
+        functional_failure_increase_count=functional_failure_increase_count,
+    )
+    comparison = ExecutionComparisonService.compare_runs(
+        db,
+        test_run_id=test_run_id,
+        baseline_run_id=baseline_run_id,
+        current_user=current_user,
+        thresholds=thresholds,
+    )
+    return ApiResponse(message="Test run comparison completed successfully", data=comparison)
+
+
+@router.get(
+    "/test-runs/{test_run_id}/regressions/{baseline_run_id}",
+    response_model=ApiResponse[List[RegressionFindingOut]],
+    summary="Retrieve detected regressions for a TestRun compared against a baseline TestRun",
+)
+def get_test_run_regressions(
+    test_run_id: uuid.UUID,
+    baseline_run_id: uuid.UUID,
+    response_time_increase_percent: float = Query(default=10.0, ge=0.0),
+    p95_increase_percent: float = Query(default=10.0, ge=0.0),
+    failure_rate_increase_percent: float = Query(default=1.0, ge=0.0),
+    throughput_decrease_percent: float = Query(default=10.0, ge=0.0, le=100.0),
+    functional_failure_increase_count: int = Query(default=0, ge=0),
+    severity: Optional[Literal["low", "medium", "high", "critical"]] = None,
+    db: Session = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+):
+    thresholds = RegressionThresholds(
+        response_time_increase_percent=response_time_increase_percent,
+        p95_increase_percent=p95_increase_percent,
+        failure_rate_increase_percent=failure_rate_increase_percent,
+        throughput_decrease_percent=throughput_decrease_percent,
+        functional_failure_increase_count=functional_failure_increase_count,
+    )
+    findings, _ = ExecutionComparisonService.get_regressions(
+        db,
+        test_run_id=test_run_id,
+        baseline_run_id=baseline_run_id,
+        current_user=current_user,
+        thresholds=thresholds,
+        severity_filter=severity,
+    )
+    return ApiResponse(message="Regression findings retrieved successfully", data=findings)
