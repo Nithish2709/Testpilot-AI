@@ -328,5 +328,57 @@ Because local filesystem unlinks and PostgreSQL transactions cannot share a sing
 - **Verified**: Signal TTL scoping, stale `execution_id` isolation, fail-closed `require_distributed=True`, watcher cancellation forwarding to Locust & Playwright engines, idempotent cancellation, honest `signal_redis_backed` reporting, and reconciliation cleanup (`tests/test_cross_process_cancellation.py`).
 - **Not Verified (Explicitly Skipped)**: Live Redis cross-process signal visibility (`test_real_redis_cross_process_cancellation_signal`) requires a running Redis server, which is offline in this environment.
 
+---
+
+## 14. End-to-End Execution Lifecycle Verification (Phase 4.8)
+
+### Complete Verified Flow (`tests/test_execution_e2e.py`)
+`API Request -> Celery Dispatch -> ExecutionOrchestrationService -> ExecutionManager -> Locust / Playwright (real offline subprocesses) -> ResultProcessingService -> PostgreSQL/SQLite Persistence -> Evidence Retrieval API -> Deletion -> ExecutionReconciliationService`.
+
+### Verified End-to-End Scenarios
+1. **API Auth, Idempotency, Queued Cancellation & Broker Failure**: Verifies JWT auth, cross-user 403 isolation, `Idempotency-Key` replay returning the identical `TestRun` and `job_id`, `GET /api/v1/jobs/{job_id}`, idempotent queued cancellation preventing late Celery task execution, and immediate `TestRun` failure (`503`) on broker outage.
+2. **Real Offline Locust Subprocess E2E**: Launches `tests/locust_test_harness.py` through `ExecutionOrchestrationService`, persists `TestResult` and `PerformanceMetric` rows, verifies `GET /api/v1/test-runs/{id}/results`, and verifies reconciliation syncs stale `JobStore` state without altering `completed`.
+3. **Real Offline Playwright Chromium E2E & Evidence Retrieval API**: Launches `tests/playwright_test_harness.py` executing `navigate`, `fill`, `click`, `assert_text`, `screenshot`, and `dom_snapshot` (with `DomSnapshotConfig.sensitive_patterns`), persists `Evidence` rows, verifies owner listing/metadata/binary PNG download/sanitized DOM snapshot download, rejects cross-user access (`403` list, `404` metadata), and verifies deletion (`DELETE /api/v1/evidence/{id}` followed by `404`).
+4. **Real Offline Multi-Engine E2E (Locust + Playwright)**: Executes both engines sequentially in a single `TestRun`, verifying task partitioning, combined `TestResult` + `PerformanceMetric` + `Evidence` persistence, and `completed` status.
+
+### Remaining Limitations
+- Multi-engine execution inside `ExecutionManager` runs engines **sequentially** in deterministic order (not concurrently).
+- Live Redis (`127.0.0.1:6379`) and multi-process Celery broker/worker integration tests remain explicitly skipped in this workspace until a Redis server is started.
+- AI defect analysis, report generation, frontend UI, distributed Locust workers, and Celery Beat scheduling remain out of scope through Phase 4.8.
+
+---
+
+## 15. Execution Analytics and Performance Intelligence Foundation (Phase 4.9)
+
+### Read-Only Deterministic Service (`app/services/execution_analytics_service.py`, `app/schemas/analytics.py`)
+`ExecutionAnalyticsService` transforms persisted `TestRun`, `TestResult`, and `PerformanceMetric` rows into structured analytics without mutating database state and without invoking AI models.
+
+### Aggregation Rules & Data Integrity
+- **Missing Metrics Stay `None`**: Unpersisted metrics are never silently zeroed; `ExecutionSummaryAnalyticsOut` explicitly returns `metrics_available` and `metrics_unavailable`.
+- **Duplicate Metric Protection**: Metrics are deduplicated by `(metric_name, canonical JSON labels)` keeping the latest `recorded_at`, reporting `duplicate_metrics_ignored`.
+- **Unit Consistency**: Durations in `s`/`us` are normalized to `ms`; rates in `ratio` or `percent` are normalized to percentage (`0–100`).
+- **Percentiles**: Uses persisted canonical `median_response_time`, `p95_response_time`, `p99_response_time` metrics first, falling back to linear-interpolated percentiles strictly from observed `TestResult.actual_value` durations when present.
+- **Explicit Endpoint Attribution**: Endpoint analytics read strictly from explicit `endpoint`/`path`/`route`/`url` labels/fields — never guessed from unrelated workflow metadata.
+- **Bounded Queries**: Scans are capped (`_MAX_SCAN_ROWS = 50000`) and paginated via `page`/`page_size`.
+
+### Deterministic Bottleneck Rules (`BottleneckThresholds`)
+- `high_response_time` (`avg_response_time > high_avg_response_time_ms`, default `1000.0 ms`)
+- `high_p95_latency` (`p95_response_time > high_p95_response_time_ms`, default `2000.0 ms`)
+- `high_failure_rate` (`failure_rate > high_failure_rate_percent`, default `5.0%`)
+- `high_latency_variation` (`max_response_time / avg_response_time > high_latency_variation_ratio`, default `3.0x`)
+- `slow_workflow_step` (`step duration > slow_step_duration_ms`, default `2000.0 ms`)
+Every bottleneck records `category`, `severity` (`low`/`medium`/`high`/`critical`), `measured_value`, `unit`, `threshold`, `affected_target`, and `supporting_metric_ids`. Missing measurements are reported in `insufficient_data_metrics` rather than labeled bottlenecks.
+
+### Analytics API Endpoints (`app/api/v1/analytics.py`)
+All endpoints require JWT authentication and enforce project ownership via `TestRunService.get_run_or_403`:
+- `GET /api/v1/test-runs/{test_run_id}/analytics/summary`
+- `GET /api/v1/test-runs/{test_run_id}/analytics/workflows` (paginated)
+- `GET /api/v1/test-runs/{test_run_id}/analytics/endpoints` (paginated)
+- `GET /api/v1/test-runs/{test_run_id}/analytics/bottlenecks` (configurable threshold query params + `severity` filter)
+
+### Known Limitations
+- Current `locust_worker.py` emits run-level summary metrics unless per-endpoint labels are persisted; when endpoint labels are absent, `/analytics/endpoints` honestly returns an empty list with an explanatory message.
+- AI defect analysis, AI recommendations, report generation, and frontend dashboards remain out of scope in Phase 4.9.
+
 
 
