@@ -478,5 +478,28 @@ Created the `report_exports` table (`export_id`, `report_id` FK `ON DELETE CASCA
 - Export storage uses the local private filesystem backend (ready to be swapped for S3/object storage behind the same interface).
 - No React frontend export viewer was added in Phase 4.13.
 
+---
+
+## 20. Report Export Lifecycle & Storage Reliability (Phase 4.14)
+
+### Lifecycle States & Migration (`app/models/ReportExport.py`, `alembic/versions/0007_report_export_lifecycle.py`)
+Extended `report_exports` with nullable `expired_at` (`DateTime(timezone=True)`) and expanded `ck_report_exports_status` to `('queued', 'running', 'completed', 'failed', 'expired', 'deleted')`. Failed, expired, and deleted exports can be regenerated in place via `request_export()` without creating duplicate rows or overwriting active/completed exports.
+
+### Retention Configuration (`app/core/config.py`)
+- `report_export_root_dir` (optional override; defaults to `storage/report_exports`)
+- `report_export_retention_days` (default `30`, UTC cutoff, `0` disables age expiration)
+- `report_export_cleanup_enabled` (default `True`)
+- `report_export_cleanup_batch_size` (default `100`, bounded `1..1000`)
+
+### Safe Deletion Strategy & API (`app/services/report_export_service.py`, `app/api/v1/test_runs_reports.py`)
+- `DELETE /api/v1/reports/{report_id}/exports/{export_id}` requires JWT + writer role + report ownership (cross-project/viewer rejected; IDOR returns `404`).
+- Active exports (`queued`/`running`) are protected (`409 EXPORT_ACTIVE`).
+- Two-phase deletion validates path containment first, commits `status="deleted"` and clears `storage_path=None` in PostgreSQL **before** deleting the file (so downloads immediately stop), and flags `orphan_pending_cleanup=True` if filesystem deletion fails. Repeated deletion requests are idempotent. Original `Report` and `Evidence` records are never deleted.
+
+### Reconciliation & Celery Cleanup (`ReportExportLifecycleService`, `cleanup_report_exports_task`)
+- Bounded batch reconciliation detects `missing_artifact`, `size_mismatch`, `invalid_path`, `unsupported_format_or_mime`, `stale_queued` (`>= 300s`), `stale_running` (`>= 900s`), `expired_export`, and `orphan_artifact` (never deleting uncertain orphan files automatically).
+- Supports `dry_run=True`, per-record exception isolation, ownership-aware distributed locking (`lock:report_export_cleanup`), and fail-closed `require_distributed_lock=True`.
+- Celery Beat scheduling is intentionally not configured in Phase 4.14.
+
 
 

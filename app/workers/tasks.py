@@ -637,6 +637,114 @@ def export_report_task(
             return {"status": "failed", "export_id": export_id, "error_category": type(exc).__name__}
 
 
+@celery_app.task(name="testpilot.cleanup_report_exports", bind=True, max_retries=2, default_retry_delay=30)
+def cleanup_report_exports_task(
+    self,
+    job_id: Optional[str] = None,
+    retention_days: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    dry_run: bool = False,
+    enabled: Optional[bool] = None,
+    export_root_dir: Optional[str] = None,
+    require_distributed_lock: bool = False,
+    session_override: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """Bounded Celery background task executing report export retention and reconciliation."""
+    from app.services.report_export_service import (
+        DEFAULT_EXPORT_ROOT_DIR,
+        LocalReportExportStore,
+        ReportExportLifecycleService,
+    )
+
+    settings = get_settings()
+    cache = get_cache_backend()
+    lock_key = "lock:report_export_cleanup"
+    lock_ttl = max(60, int(settings.celery_task_time_limit))
+    try:
+        lock_token = cache.acquire_lock(
+            lock_key,
+            ttl_seconds=lock_ttl,
+            require_distributed=require_distributed_lock,
+        )
+    except RuntimeError:
+        if job_id:
+            _update_job(job_id, "report_export_cleanup", "failed", error="Distributed lock backend unavailable.")
+        return {"status": "failed", "reason": "distributed_lock_unavailable"}
+
+    if lock_token is None:
+        if job_id:
+            _update_job(job_id, "report_export_cleanup", "skipped", result={"reason": "concurrent_cleanup_in_progress"})
+        return {"status": "skipped", "reason": "concurrent_cleanup_in_progress"}
+
+    if job_id:
+        _update_job(job_id, "report_export_cleanup", "running")
+
+    store = LocalReportExportStore(root_dir=export_root_dir or settings.report_export_root_dir or DEFAULT_EXPORT_ROOT_DIR)
+
+    def _run_cleanup(db: Session) -> Dict[str, Any]:
+        report = ReportExportLifecycleService.run_cleanup_and_reconciliation(
+            db,
+            export_store=store,
+            retention_days=retention_days,
+            batch_size=batch_size,
+            dry_run=dry_run,
+            enabled=enabled,
+            actor_id="celery:cleanup_report_exports",
+        )
+        return {
+            "status": "skipped" if not report.enabled else "completed",
+            "skipped_reason": report.skipped_reason,
+            "enabled": report.enabled,
+            "dry_run": report.dry_run,
+            "retention_days": report.retention_days,
+            "batch_size": report.batch_size,
+            "inspected_count": report.inspected_count,
+            "expired_count": report.expired_count,
+            "deleted_artifacts_count": report.deleted_artifacts_count,
+            "orphaned_artifacts_count": len(report.orphaned_artifacts_found),
+            "missing_artifacts_count": len(report.missing_artifact_export_ids),
+            "size_mismatches_count": len(report.size_mismatch_export_ids),
+            "stale_queued_count": len(report.stale_queued_export_ids),
+            "stale_running_count": len(report.stale_running_export_ids),
+            "active_exports_protected_count": report.active_exports_protected_count,
+            "failed_count": len(report.failed_operations),
+        }
+
+    try:
+        if session_override is not None:
+            summary = _run_cleanup(session_override)
+        else:
+            factory = get_session_factory()
+            with factory() as db:
+                try:
+                    summary = _run_cleanup(db)
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
+
+        if job_id:
+            _update_job(job_id, "report_export_cleanup", summary["status"], result=summary)
+        return summary
+    except (SQLAlchemyError, OSError) as exc:
+        cache.release_lock(lock_key, lock_token)
+        lock_token = None
+        retries = getattr(self.request, "retries", 0)
+        if retries < self.max_retries and session_override is None:
+            raise self.retry(exc=exc, countdown=30)
+        if job_id:
+            _update_job(job_id, "report_export_cleanup", "failed", error="Report export cleanup failed.")
+        return {"status": "failed", "error_type": type(exc).__name__}
+    except Exception as exc:
+        logger.error("report_export_cleanup_failed", job_id=job_id, error_type=type(exc).__name__)
+        if job_id:
+            _update_job(job_id, "report_export_cleanup", "failed", error="Report export cleanup failed.")
+        return {"status": "failed", "error_type": type(exc).__name__}
+    finally:
+        if lock_token is not None:
+            cache.release_lock(lock_key, lock_token)
+
+
 @celery_app.task(name="testpilot.cleanup_evidence", bind=True, max_retries=2, default_retry_delay=30)
 def cleanup_evidence_task(
     self,

@@ -1,6 +1,7 @@
 """Secure PDF/HTML report document rendering, private export storage, and service (Phase 4.13)."""
 
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import html
 from io import BytesIO
 import os
@@ -18,8 +19,10 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.exceptions import NotFoundError, ValidationDomainError
+from app.core.config import get_settings
+from app.core.exceptions import ConflictError, NotFoundError, ValidationDomainError
 from app.core.logging import get_logger
+from app.core.middleware import log_audit_event
 from app.models import Application, Project, Report, ReportExport, TestRun, User
 from app.schemas.execution_reports import ReportIntelligenceOut
 from app.services.evidence_service import sanitize_text_secrets
@@ -137,6 +140,27 @@ class LocalReportExportStore:
             target.unlink()
             return True
         return False
+
+    def artifact_exists(self, rel_path: str) -> bool:
+        return self._resolve_safe(rel_path).is_file()
+
+    def get_artifact_size(self, rel_path: str) -> Optional[int]:
+        target = self._resolve_safe(rel_path)
+        return target.stat().st_size if target.is_file() else None
+
+    def list_artifact_files(self, *, max_files: int = 1000) -> List[str]:
+        """List relative paths of non-temporary export files under the storage root."""
+        if not self._root.is_dir():
+            return []
+        found: List[str] = []
+        for path in self._root.rglob("*"):
+            if not path.is_file() or path.name.startswith(".tmp_exp_"):
+                continue
+            rel = path.relative_to(self._root).as_posix()
+            found.append(rel)
+            if len(found) >= max(1, int(max_files)):
+                break
+        return found
 
 
 def _build_document_context(
@@ -543,10 +567,14 @@ class ReportExportService:
         if existing is not None:
             if existing.status in ("completed", "queued", "running"):
                 return existing, False
-            # Allow retry of a failed export without creating a duplicate row
+            # Allow clean retry/regeneration for failed, expired, or deleted exports without duplicates
             existing.status = "queued"
             existing.error_category = None
+            existing.storage_path = None
+            existing.mime_type = None
+            existing.file_size_bytes = None
             existing.completed_at = None
+            existing.expired_at = None
             db.commit()
             db.refresh(existing)
             return existing, True
@@ -635,3 +663,282 @@ class ReportExportService:
                 db.refresh(fresh)
             logger.error("report_export_failed", export_id=str(export_id), error_type=type(exc).__name__)
             raise
+
+    @staticmethod
+    def delete_export(
+        db: Session,
+        *,
+        report_id: uuid.UUID,
+        export_id: uuid.UUID,
+        current_user: User,
+        export_store: LocalReportExportStore,
+    ) -> Dict[str, Any]:
+        """
+        Safely delete a report export using a two-phase strategy (DB first, then artifact).
+
+        Prevents active exports from being deleted, validates storage path containment, and
+        is idempotent on already-deleted exports. Original Reports and Evidence are untouched.
+        """
+        ensure_writer(current_user)
+        ReportService.get_report_or_403(db, report_id, current_user)
+        exp = db.get(ReportExport, export_id)
+        if exp is None or exp.report_id != report_id:
+            raise NotFoundError(code="EXPORT_NOT_FOUND", message="The requested report export does not exist.")
+        if exp.status in ("queued", "running"):
+            raise ConflictError(
+                code="EXPORT_ACTIVE",
+                message=f"Cannot delete an export currently in state '{exp.status}'.",
+            )
+        if exp.status == "deleted":
+            return {
+                "export_id": exp.export_id,
+                "report_id": exp.report_id,
+                "status": "deleted",
+                "deleted": True,
+                "artifact_deleted": False,
+                "artifact_existed": False,
+                "orphan_pending_cleanup": False,
+            }
+
+        old_path = exp.storage_path
+        if old_path:
+            # Validate containment BEFORE committing DB state change
+            export_store._resolve_safe(old_path)
+
+        exp.status = "deleted"
+        exp.storage_path = None
+        exp.completed_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(exp)
+
+        artifact_existed = False
+        artifact_deleted = False
+        orphan_pending = False
+        if old_path:
+            try:
+                artifact_existed = export_store.artifact_exists(old_path)
+                if artifact_existed:
+                    artifact_deleted = export_store.delete_export(old_path)
+            except Exception as exc:
+                orphan_pending = True
+                logger.warning(
+                    "report_export_orphan_delete_failed",
+                    export_id=str(export_id),
+                    error_type=type(exc).__name__,
+                )
+
+        log_audit_event(
+            "REPORT_EXPORT_DELETE",
+            actor_id=str(current_user.user_id),
+            resource_type="report_export",
+            resource_id=str(export_id),
+            outcome="partial" if orphan_pending else "success",
+            metadata={"report_id": str(report_id), "orphan_pending_cleanup": orphan_pending},
+        )
+        return {
+            "export_id": exp.export_id,
+            "report_id": exp.report_id,
+            "status": exp.status,
+            "deleted": True,
+            "artifact_deleted": artifact_deleted,
+            "artifact_existed": artifact_existed,
+            "orphan_pending_cleanup": orphan_pending,
+        }
+
+
+def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+@dataclass(frozen=True)
+class ExportReconciliationSummary:
+    """Structured outcome returned by ReportExportLifecycleService.run_cleanup_and_reconciliation."""
+
+    enabled: bool
+    dry_run: bool
+    retention_days: int
+    batch_size: int
+    skipped_reason: Optional[str] = None
+    inspected_count: int = 0
+    expired_count: int = 0
+    deleted_artifacts_count: int = 0
+    orphaned_artifacts_found: List[str] = field(default_factory=list)
+    missing_artifact_export_ids: List[str] = field(default_factory=list)
+    size_mismatch_export_ids: List[str] = field(default_factory=list)
+    invalid_path_export_ids: List[str] = field(default_factory=list)
+    unsupported_format_export_ids: List[str] = field(default_factory=list)
+    stale_queued_export_ids: List[str] = field(default_factory=list)
+    stale_running_export_ids: List[str] = field(default_factory=list)
+    active_exports_protected_count: int = 0
+    failed_operations: List[Dict[str, str]] = field(default_factory=list)
+
+
+class ReportExportLifecycleService:
+    """Bounded retention cleanup and storage integrity reconciliation for report exports (Phase 4.14)."""
+
+    @staticmethod
+    def run_cleanup_and_reconciliation(
+        db: Session,
+        *,
+        export_store: LocalReportExportStore,
+        retention_days: Optional[int] = None,
+        batch_size: Optional[int] = None,
+        dry_run: bool = False,
+        enabled: Optional[bool] = None,
+        queued_grace_seconds: float = 300.0,
+        running_grace_seconds: float = 900.0,
+        now: Optional[datetime] = None,
+        actor_id: str = "system:export_reconciler",
+    ) -> ExportReconciliationSummary:
+        settings = get_settings()
+        is_enabled = settings.report_export_cleanup_enabled if enabled is None else bool(enabled)
+        eff_retention = int(settings.report_export_retention_days if retention_days is None else retention_days)
+        eff_batch = max(1, min(int(settings.report_export_cleanup_batch_size if batch_size is None else batch_size), 1000))
+
+        if not is_enabled:
+            return ExportReconciliationSummary(
+                enabled=False,
+                dry_run=dry_run,
+                retention_days=eff_retention,
+                batch_size=eff_batch,
+                skipped_reason="cleanup_disabled",
+            )
+
+        current_time = _ensure_utc(now) or datetime.now(timezone.utc)
+        cutoff = current_time - timedelta(days=eff_retention) if eff_retention > 0 else current_time
+
+        stmt = (
+            select(ReportExport)
+            .order_by(ReportExport.created_at.asc(), ReportExport.export_id.asc())
+            .limit(eff_batch)
+        )
+        exports = list(db.execute(stmt).scalars().all())
+        known_paths = {e.storage_path for e in exports if e.storage_path}
+
+        inspected = 0
+        expired_count = 0
+        deleted_artifacts = 0
+        missing_ids: List[str] = []
+        mismatch_ids: List[str] = []
+        invalid_path_ids: List[str] = []
+        unsupported_ids: List[str] = []
+        stale_queued_ids: List[str] = []
+        stale_running_ids: List[str] = []
+        protected_active = 0
+        failures: List[Dict[str, str]] = []
+
+        for exp in exports:
+            inspected += 1
+            eid = str(exp.export_id)
+            try:
+                if exp.export_format not in MIME_BY_FORMAT:
+                    unsupported_ids.append(eid)
+                    continue
+
+                if exp.status == "queued":
+                    age_s = (current_time - (_ensure_utc(exp.created_at) or current_time)).total_seconds()
+                    if age_s >= queued_grace_seconds:
+                        stale_queued_ids.append(eid)
+                        if not dry_run:
+                            exp.status = "failed"
+                            exp.error_category = "stale_queued"
+                            exp.completed_at = current_time
+                            db.commit()
+                    else:
+                        protected_active += 1
+                    continue
+
+                if exp.status == "running":
+                    age_s = (current_time - (_ensure_utc(exp.created_at) or current_time)).total_seconds()
+                    if age_s >= running_grace_seconds:
+                        stale_running_ids.append(eid)
+                        if not dry_run:
+                            exp.status = "failed"
+                            exp.error_category = "stale_running"
+                            exp.completed_at = current_time
+                            db.commit()
+                    else:
+                        protected_active += 1
+                    continue
+
+                if exp.status == "deleted":
+                    continue
+
+                # Integrity checks for completed exports
+                if exp.status == "completed":
+                    if exp.mime_type and exp.mime_type != MIME_BY_FORMAT.get(exp.export_format):
+                        unsupported_ids.append(eid)
+                    if not exp.storage_path:
+                        missing_ids.append(eid)
+                    else:
+                        try:
+                            actual_size = export_store.get_artifact_size(exp.storage_path)
+                        except ValidationDomainError:
+                            invalid_path_ids.append(eid)
+                            continue
+                        if actual_size is None:
+                            missing_ids.append(eid)
+                        elif exp.file_size_bytes is not None and actual_size != exp.file_size_bytes:
+                            mismatch_ids.append(eid)
+
+                # Retention expiration for completed / failed exports
+                ref_ts = _ensure_utc(exp.completed_at) or _ensure_utc(exp.created_at) or current_time
+                if exp.status in ("completed", "failed") and eff_retention > 0 and ref_ts <= cutoff:
+                    expired_count += 1
+                    if not dry_run:
+                        old_path = exp.storage_path
+                        exp.status = "expired"
+                        exp.expired_at = current_time
+                        exp.storage_path = None
+                        db.commit()
+                        if old_path:
+                            try:
+                                if export_store.delete_export(old_path):
+                                    deleted_artifacts += 1
+                            except Exception as fs_exc:
+                                failures.append({"export_id": eid, "error_type": type(fs_exc).__name__})
+            except Exception as exc:
+                db.rollback()
+                failures.append({"export_id": eid, "error_type": type(exc).__name__})
+
+        # Orphan artifact detection (files present on disk with no DB record in known_paths)
+        all_files = export_store.list_artifact_files(max_files=eff_batch * 5)
+        orphans = [rel for rel in all_files if rel not in known_paths]
+
+        log_audit_event(
+            "REPORT_EXPORT_RECONCILED",
+            actor_id=actor_id,
+            resource_type="report_export",
+            resource_id="batch",
+            outcome="partial" if failures else "success",
+            metadata={
+                "dry_run": dry_run,
+                "inspected": inspected,
+                "expired": expired_count,
+                "orphans": len(orphans),
+                "missing": len(missing_ids),
+                "failures": len(failures),
+            },
+        )
+        return ExportReconciliationSummary(
+            enabled=True,
+            dry_run=dry_run,
+            retention_days=eff_retention,
+            batch_size=eff_batch,
+            inspected_count=inspected,
+            expired_count=expired_count,
+            deleted_artifacts_count=deleted_artifacts,
+            orphaned_artifacts_found=orphans,
+            missing_artifact_export_ids=missing_ids,
+            size_mismatch_export_ids=mismatch_ids,
+            invalid_path_export_ids=invalid_path_ids,
+            unsupported_format_export_ids=unsupported_ids,
+            stale_queued_export_ids=stale_queued_ids,
+            stale_running_export_ids=stale_running_ids,
+            active_exports_protected_count=protected_active,
+            failed_operations=failures,
+        )

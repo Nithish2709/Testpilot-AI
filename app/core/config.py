@@ -50,6 +50,10 @@ class Settings(BaseSettings):
     evidence_retention_days: int = Field(default=30, ge=0, le=3650)
     evidence_cleanup_enabled: bool = True
     evidence_cleanup_batch_size: int = Field(default=100, ge=1, le=1000)
+    report_export_root_dir: Optional[str] = None
+    report_export_retention_days: int = Field(default=30, ge=0, le=3650)
+    report_export_cleanup_enabled: bool = True
+    report_export_cleanup_batch_size: int = Field(default=100, ge=1, le=1000)
 
     # Redis & Celery
     redis_url: str = "redis://localhost:6379/0"

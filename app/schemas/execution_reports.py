@@ -235,6 +235,17 @@ class ReportExportOut(BaseModel):
     error_category: Optional[str] = None
     created_at: datetime
     completed_at: Optional[datetime] = None
+    expired_at: Optional[datetime] = None
+
+
+class ReportExportDeleteOut(BaseModel):
+    export_id: uuid.UUID
+    report_id: uuid.UUID
+    status: str
+    deleted: bool
+    artifact_deleted: bool
+    artifact_existed: bool
+    orphan_pending_cleanup: bool = False
 
 
 class EvidenceOut(BaseModel):

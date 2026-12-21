@@ -23,6 +23,7 @@ from app.schemas.execution_reports import (
     DefectOut,
     PerformanceMetricOut,
     ReportCreateRequest,
+    ReportExportDeleteOut,
     ReportExportOut,
     ReportIntelligenceOut,
     ReportOut,
@@ -369,4 +370,29 @@ def download_report_export(
             "Content-Disposition": f'attachment; filename="{filename}"',
             "X-Content-Type-Options": "nosniff",
         },
+    )
+
+
+@router.delete(
+    "/reports/{report_id}/exports/{export_id}",
+    response_model=ApiResponse[ReportExportDeleteOut],
+    summary="Safely delete a non-active PDF/HTML report export",
+)
+def delete_report_export(
+    report_id: uuid.UUID,
+    export_id: uuid.UUID,
+    db: Session = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+    export_store: LocalReportExportStore = Depends(get_report_export_store),
+):
+    result = ReportExportService.delete_export(
+        db,
+        report_id=report_id,
+        export_id=export_id,
+        current_user=current_user,
+        export_store=export_store,
+    )
+    return ApiResponse(
+        message="Report export deleted successfully",
+        data=ReportExportDeleteOut(**result),
     )
