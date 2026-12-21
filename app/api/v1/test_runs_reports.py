@@ -221,19 +221,13 @@ def get_report(
 @router.get(
     "/reports/{report_id}/intelligence",
     response_model=ApiResponse[ReportIntelligenceOut],
-    summary="Retrieve deterministic execution analytics, bottlenecks, and optional baseline comparison for a report",
+    summary="Retrieve persisted execution intelligence snapshot for a report",
 )
 def get_report_intelligence(
     report_id: uuid.UUID,
-    baseline_run_id: Optional[uuid.UUID] = Query(default=None),
     db: Session = Depends(get_db_session),
     current_user: User = Depends(get_current_user),
 ):
     rep = ReportService.get_report_or_403(db, report_id, current_user)
-    intelligence = ReportIntelligenceService.build_intelligence(
-        db,
-        test_run_id=rep.test_run_id,
-        current_user=current_user,
-        baseline_run_id=baseline_run_id,
-    )
-    return ApiResponse(message="Report intelligence retrieved successfully", data=intelligence)
+    intelligence = ReportIntelligenceService.load_persisted_snapshot(rep)
+    return ApiResponse(message="Report intelligence snapshot retrieved successfully", data=intelligence)

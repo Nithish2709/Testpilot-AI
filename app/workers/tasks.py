@@ -470,6 +470,23 @@ def generate_report_task(
             _update_job(job_id, "report_generation", "failed", resource_id=test_run_id, error="Test run not found.")
             return {"status": "failed"}
 
+        storage_path = f"reports/{test_run_id}/report_{job_id[:8]}.{report_type}"
+        existing_rep = ReportRepository.get_by_run_and_storage_path(db, run.test_run_id, storage_path)
+        if existing_rep is not None and existing_rep.intelligence_snapshot is not None:
+            persisted_intel = ReportIntelligenceService.load_persisted_snapshot(existing_rep)
+            payload = {
+                "report_id": str(existing_rep.report_id),
+                "test_run_id": test_run_id,
+                "baseline_run_id": str(persisted_intel.baseline_run_id) if persisted_intel.baseline_run_id else None,
+                "report_type": existing_rep.report_type,
+                "storage_path": existing_rep.storage_path,
+                "schema_version": existing_rep.intelligence_schema_version,
+                "intelligence": persisted_intel.model_dump(mode="json"),
+                "deduplicated": True,
+            }
+            _update_job(job_id, "report_generation", "completed", resource_id=str(existing_rep.report_id), result=payload)
+            return payload
+
         base_uuid = uuid.UUID(baseline_run_id) if baseline_run_id else None
         bn_cfg = BottleneckThresholds(**bottleneck_thresholds) if bottleneck_thresholds else None
         rg_cfg = RegressionThresholds(**regression_thresholds) if regression_thresholds else None
@@ -484,8 +501,6 @@ def generate_report_task(
         )
         intelligence_dict = intelligence.model_dump(mode="json")
 
-        storage_path = f"reports/{test_run_id}/report_{job_id[:8]}.{report_type}"
-        rep: Report = ReportRepository.create(db, run.test_run_id, report_type, storage_path)
         graph = build_reporting_graph()
         ai_meta: Dict[str, Any] = {}
         narrative_status = "skipped"
@@ -516,14 +531,38 @@ def generate_report_task(
             narrative_status = "skipped"
             ai_meta = {"note": "Deterministic report intelligence stored; AI narrative skipped."}
 
-        intelligence_dict["ai_narrative_status"] = narrative_status
+        validated_snapshot, schema_ver, gen_at = ReportIntelligenceService.validate_snapshot_for_persistence(
+            intelligence,
+            ai_narrative_status=narrative_status,
+        )
+
+        if existing_rep is not None:
+            rep = ReportRepository.save_intelligence_snapshot(
+                db,
+                existing_rep,
+                intelligence_snapshot=validated_snapshot,
+                intelligence_schema_version=schema_ver,
+                intelligence_generated_at=gen_at,
+            )
+        else:
+            rep = ReportRepository.create(
+                db,
+                run.test_run_id,
+                report_type,
+                storage_path,
+                intelligence_snapshot=validated_snapshot,
+                intelligence_schema_version=schema_ver,
+                intelligence_generated_at=gen_at,
+            )
+
         payload = {
             "report_id": str(rep.report_id),
             "test_run_id": test_run_id,
             "baseline_run_id": baseline_run_id,
             "report_type": report_type,
             "storage_path": storage_path,
-            "intelligence": intelligence_dict,
+            "schema_version": schema_ver,
+            "intelligence": validated_snapshot,
             **ai_meta,
         }
         _update_job(job_id, "report_generation", "completed", resource_id=str(rep.report_id), result=payload)

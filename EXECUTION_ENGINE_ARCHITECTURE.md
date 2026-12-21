@@ -428,5 +428,31 @@ All endpoints require JWT authentication and enforce project ownership via `Test
 - Report storage metadata (`storage_path`) remains unchanged; intelligence bundles are returned dynamically from persisted execution rows and included inside the `generate_report_task` `JobStore` output.
 - No frontend report viewer or external PDF/HTML rendering engine was added in Phase 4.11.
 
+---
+
+## 18. Persistent Report Intelligence Storage (Phase 4.12)
+
+### Database Design & Migration (`alembic/versions/0005_report_intelligence_snapshot.py`, `app/models/Report.py`)
+Extended the existing `reports` table with three nullable columns and a uniqueness constraint (zero extra tables, zero destructive changes):
+- `intelligence_snapshot` (`JSON().with_variant(postgresql.JSONB(), "postgresql")`, nullable) — validated `ReportIntelligenceOut` payload.
+- `intelligence_schema_version` (`VARCHAR(20)`, nullable) — explicit schema version (currently `"1.0"`).
+- `intelligence_generated_at` (`DateTime(timezone=True)`, nullable) — UTC snapshot generation timestamp.
+- `uq_reports_run_storage_path` — unique `(test_run_id, storage_path)` preventing duplicate `Report` rows during Celery retries.
+
+### Persistence, Retry Deduplication & Versioning (`app/services/report_intelligence_service.py`, `app/workers/tasks.py`)
+- `generate_report_task` checks `ReportRepository.get_by_run_and_storage_path()` first; if a report already holds a persisted snapshot, retries return the stored bundle (`deduplicated=True`) without duplicating rows or recalculating metrics.
+- `validate_snapshot_for_persistence()` enforces `SUPPORTED_INTELLIGENCE_SCHEMA_VERSIONS` (`{"1.0"}`), stamps `schema_version` and UTC `generated_at`, and validates against `ReportIntelligenceOut` before committing.
+- AI narrative failures still persist valid deterministic intelligence with `ai_narrative_status="skipped"`.
+
+### Retrieval API & Backward Compatibility (`app/api/v1/test_runs_reports.py`, `app/schemas/execution_reports.py`)
+- `GET /api/v1/reports/{report_id}/intelligence` reads **only** the persisted database snapshot via `ReportIntelligenceService.load_persisted_snapshot()` (independent of `JobStore`, never recalculating analytics).
+- Legacy reports without a snapshot remain valid in `ReportOut` (`has_intelligence=False`) and return `404 INTELLIGENCE_NOT_AVAILABLE` on `/intelligence`.
+- Unsupported schema versions and corrupted payloads return explicit `422` errors (`UNSUPPORTED_INTELLIGENCE_SCHEMA`, `CORRUPTED_INTELLIGENCE_SNAPSHOT`).
+- Copies are validated on read (`copy.deepcopy`) so retrieval cannot mutate ORM-tracked snapshots.
+
+### Verification Status & Known Limitations
+- Migration `0005_report_intelligence` upgrade, JSONB column check, downgrade to `0004_evidence_metadata`, and re-upgrade to `head` are verified against an isolated temporary PostgreSQL database (`tests/test_postgresql_report_intelligence_migration.py`).
+- No frontend report viewer or PDF/HTML rendering engine was added in Phase 4.12.
+
 
 

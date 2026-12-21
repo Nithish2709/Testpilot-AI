@@ -168,9 +168,14 @@ class ReportCreateRequest(BaseModel):
     regression_thresholds: Optional[RegressionThresholds] = None
 
 
-class ReportIntelligenceOut(BaseModel):
-    """Deterministic execution intelligence section attached to generated reports (Phase 4.11)."""
+INTELLIGENCE_SCHEMA_VERSION = "1.0"
 
+
+class ReportIntelligenceOut(BaseModel):
+    """Deterministic execution intelligence section attached to generated reports (Phase 4.11/4.12)."""
+
+    schema_version: str = INTELLIGENCE_SCHEMA_VERSION
+    generated_at: Optional[datetime] = None
     test_run_id: uuid.UUID
     baseline_run_id: Optional[uuid.UUID] = None
     execution_summary: ExecutionSummaryAnalyticsOut
@@ -192,6 +197,30 @@ class ReportOut(BaseModel):
     report_type: str
     storage_path: str
     generated_at: datetime
+    intelligence_schema_version: Optional[str] = None
+    intelligence_generated_at: Optional[datetime] = None
+    has_intelligence: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _populate_has_intelligence(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            if "has_intelligence" not in value:
+                value["has_intelligence"] = value.get("intelligence_snapshot") is not None
+            return value
+        snap = getattr(value, "intelligence_snapshot", None)
+        if not hasattr(value, "has_intelligence"):
+            return {
+                "report_id": value.report_id,
+                "test_run_id": value.test_run_id,
+                "report_type": value.report_type,
+                "storage_path": value.storage_path,
+                "generated_at": value.generated_at,
+                "intelligence_schema_version": getattr(value, "intelligence_schema_version", None),
+                "intelligence_generated_at": getattr(value, "intelligence_generated_at", None),
+                "has_intelligence": snap is not None,
+            }
+        return value
 
 
 class EvidenceOut(BaseModel):

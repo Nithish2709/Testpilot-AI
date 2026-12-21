@@ -138,22 +138,40 @@ def test_report_generation_with_and_without_baseline_and_ai_isolation(client, ap
     assert job_store.get_job(job_id)["status"] == "completed"
 
     report_id = out["report_id"]
-    # Backward-compatible ReportOut still works unchanged
+    # Backward-compatible ReportOut exposes durable snapshot metadata
     meta_resp = client.get(f"/api/v1/reports/{report_id}", headers=headers)
     assert meta_resp.status_code == 200
     assert meta_resp.json()["data"]["report_id"] == report_id
+    assert meta_resp.json()["data"]["has_intelligence"] is True
+    assert meta_resp.json()["data"]["intelligence_schema_version"] == "1.0"
+    assert meta_resp.json()["data"]["intelligence_generated_at"] is not None
 
-    # Intelligence endpoint returns structured analytics + comparison
-    intel_resp = client.get(
-        f"/api/v1/reports/{report_id}/intelligence?baseline_run_id={base_run.test_run_id}",
-        headers=headers,
-    )
+    # Clear JobStore completely — intelligence MUST still be served from PostgreSQL/DB
+    job_store.cache.reset_memory()
+    assert job_store.get_job(job_id) is None
+
+    intel_resp = client.get(f"/api/v1/reports/{report_id}/intelligence", headers=headers)
     assert intel_resp.status_code == 200
     intel = intel_resp.json()["data"]
+    assert intel["schema_version"] == "1.0"
+    assert intel["generated_at"] is not None
     assert intel["execution_summary"]["avg_response_time_ms"] == 400.0
     assert intel["execution_summary"]["p95_response_time_ms"] == 2500.0  # From observed step duration
     assert len(intel["regressions"]) == 1
     assert intel["regressions"][0]["metric_name"] == "avg_response_time_ms"
+
+    # Celery retry deduplication: re-running same job_id returns existing persisted snapshot
+    with patch("app.workers.tasks.build_reporting_graph", return_value=_FakeGraph()):
+        retry_out = generate_report_task.run(
+            job_id=job_id,
+            test_run_id=str(curr_run.test_run_id),
+            report_type="json",
+            baseline_run_id=str(base_run.test_run_id),
+            session_override=api_db_session,
+        )
+    assert retry_out.get("deduplicated") is True
+    assert retry_out["report_id"] == report_id
+    assert api_db_session.query(Report).filter(Report.test_run_id == curr_run.test_run_id).count() == 1
 
 
 def test_report_generation_ai_failure_fallback_and_no_baseline(api_db_session):
@@ -200,15 +218,40 @@ def test_report_cross_project_baseline_and_rbac_enforcement(client, api_db_sessi
     )
     assert bad.status_code == 422
 
-    # Legacy report created directly without intelligence metadata still works via /intelligence
+    # Legacy report created directly without intelligence metadata returns 404 (never silently regenerated)
     legacy = Report(test_run_id=run_a.test_run_id, report_type="html", storage_path=f"reports/{run_a.test_run_id}/legacy.html")
     api_db_session.add(legacy)
     api_db_session.commit()
     api_db_session.refresh(legacy)
 
-    assert client.get(f"/api/v1/reports/{legacy.report_id}/intelligence", headers=owner_headers).status_code == 200
+    legacy_meta = client.get(f"/api/v1/reports/{legacy.report_id}", headers=owner_headers)
+    assert legacy_meta.status_code == 200
+    assert legacy_meta.json()["data"]["has_intelligence"] is False
+    legacy_intel = client.get(f"/api/v1/reports/{legacy.report_id}/intelligence", headers=owner_headers)
+    assert legacy_intel.status_code == 404
+    assert legacy_intel.json()["error"]["code"] == "INTELLIGENCE_NOT_AVAILABLE"
     assert client.get(f"/api/v1/reports/{legacy.report_id}/intelligence", headers=other_headers).status_code == 403
     assert client.get(f"/api/v1/reports/{legacy.report_id}/intelligence").status_code == 401
+
+    # Unsupported schema version and corrupted snapshot handled cleanly
+    bad_ver = Report(
+        test_run_id=run_a.test_run_id,
+        report_type="json",
+        storage_path=f"reports/{run_a.test_run_id}/badver.json",
+        intelligence_snapshot={"schema_version": "99.0"},
+        intelligence_schema_version="99.0",
+    )
+    corrupt = Report(
+        test_run_id=run_a.test_run_id,
+        report_type="json",
+        storage_path=f"reports/{run_a.test_run_id}/corrupt.json",
+        intelligence_snapshot={"schema_version": "1.0", "bad": "shape"},
+        intelligence_schema_version="1.0",
+    )
+    api_db_session.add_all([bad_ver, corrupt])
+    api_db_session.commit()
+    assert client.get(f"/api/v1/reports/{bad_ver.report_id}/intelligence", headers=owner_headers).status_code == 422
+    assert client.get(f"/api/v1/reports/{corrupt.report_id}/intelligence", headers=owner_headers).status_code == 422
 
 
 def _create_user_id(db_session, suffix: str) -> uuid.UUID:

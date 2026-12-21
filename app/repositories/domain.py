@@ -761,12 +761,56 @@ class ReportRepository:
         return db.get(Report, report_id)
 
     @staticmethod
-    def create(db: Session, test_run_id: uuid.UUID, report_type: str, storage_path: str) -> Report:
-        rep = Report(test_run_id=test_run_id, report_type=report_type, storage_path=storage_path)
+    def get_by_run_and_storage_path(
+        db: Session,
+        test_run_id: uuid.UUID,
+        storage_path: str,
+    ) -> Optional[Report]:
+        stmt = select(Report).where(
+            Report.test_run_id == test_run_id,
+            Report.storage_path == storage_path,
+        )
+        return db.execute(stmt).scalar_one_or_none()
+
+    @staticmethod
+    def create(
+        db: Session,
+        test_run_id: uuid.UUID,
+        report_type: str,
+        storage_path: str,
+        *,
+        intelligence_snapshot: Optional[Dict[str, Any]] = None,
+        intelligence_schema_version: Optional[str] = None,
+        intelligence_generated_at: Optional[datetime] = None,
+    ) -> Report:
+        rep = Report(
+            test_run_id=test_run_id,
+            report_type=report_type,
+            storage_path=storage_path,
+            intelligence_snapshot=intelligence_snapshot,
+            intelligence_schema_version=intelligence_schema_version,
+            intelligence_generated_at=intelligence_generated_at,
+        )
         db.add(rep)
         db.flush()
         db.refresh(rep)
         return rep
+
+    @staticmethod
+    def save_intelligence_snapshot(
+        db: Session,
+        report: Report,
+        *,
+        intelligence_snapshot: Dict[str, Any],
+        intelligence_schema_version: str,
+        intelligence_generated_at: datetime,
+    ) -> Report:
+        report.intelligence_snapshot = intelligence_snapshot
+        report.intelligence_schema_version = intelligence_schema_version
+        report.intelligence_generated_at = intelligence_generated_at
+        db.flush()
+        db.refresh(report)
+        return report
 
     @staticmethod
     def list_by_run(
