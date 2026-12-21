@@ -229,6 +229,7 @@ def test_cancel_test_run_idempotency_and_reconciliation_clears_stale_signal(api_
 # Real Redis Cross-Process Cancellation Test (skipped when Redis is offline)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.integration
 def test_real_redis_cross_process_cancellation_signal():
     with isolated_redis_namespace() as (cache, _store, prefix):
         other = CacheBackend(redis_url=cache._redis_url)

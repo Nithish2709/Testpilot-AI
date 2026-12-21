@@ -375,6 +375,7 @@ def test_multiprocess_postgres_cancel_wins_over_stale_worker_fail():
 # Category 3: Real Redis Distributed Lock Integration Tests
 # ---------------------------------------------------------------------------
 
+@pytest.mark.integration
 def test_real_redis_lock_ownership_and_atomic_claim():
     url = get_settings().redis_url
     if not _redis_is_live(url):

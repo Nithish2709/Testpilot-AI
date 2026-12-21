@@ -501,5 +501,33 @@ Extended `report_exports` with nullable `expired_at` (`DateTime(timezone=True)`)
 - Supports `dry_run=True`, per-record exception isolation, ownership-aware distributed locking (`lock:report_export_cleanup`), and fail-closed `require_distributed_lock=True`.
 - Celery Beat scheduling is intentionally not configured in Phase 4.14.
 
+---
+
+## 21. Distributed Infrastructure Reliability & Operations (Phase 4.15)
+
+### Required Existing Environment Variables (`app/core/config.py`)
+- `DATABASE_URL` — PostgreSQL connection string (authoritative source of truth).
+- `REDIS_URL` — Shared Redis URL for `CacheBackend`, distributed locks, cancellation signals, and `JobStore`.
+- `CELERY_BROKER_URL` / `CELERY_RESULT_BACKEND` — Redis broker and backend for asynchronous task delivery.
+- `CELERY_TASK_ALWAYS_EAGER` — Must be `false` in multi-worker staging/production.
+- `CELERY_TASK_TIME_LIMIT` — Bounded task execution limit (also governs cleanup lock TTL floor).
+- `EVIDENCE_ROOT_DIR`, `EVIDENCE_RETENTION_DAYS`, `EVIDENCE_CLEANUP_ENABLED`, `EVIDENCE_CLEANUP_BATCH_SIZE`
+- `REPORT_EXPORT_ROOT_DIR`, `REPORT_EXPORT_RETENTION_DAYS`, `REPORT_EXPORT_CLEANUP_ENABLED`, `REPORT_EXPORT_CLEANUP_BATCH_SIZE`
+
+### Worker Startup & Health Expectations
+- Start isolated Celery worker: `python -m celery -A app.workers.celery_app:celery_app worker --pool=solo --loglevel=info` (Windows-compatible; prefork supported on Linux).
+- API liveness: `GET /api/v1/health` (exposes no secrets or internal state).
+- Background jobs: `GET /api/v1/jobs/{job_id}` (authenticated).
+
+### Integration Test Separation (`pytest.ini`)
+- Custom marker `integration` is registered in `pytest.ini`.
+- Run non-Redis tests only: `pytest -m "not integration"`
+- Run live Redis/Celery broker tests (requires live Redis server): `pytest -m integration`
+- Live integration tests use isolated Redis DBs (`TEST_REDIS_URL` DB `15`, `TEST_CELERY_BROKER_URL` DB `14`), unique key prefixes cleaned via `SCAN`+`DELETE` (never `FLUSHALL`/`FLUSHDB`), and unique queues (`testpilot.it.<hex>`).
+
+### Verified vs. Unverified Status in This Workspace
+- **Verified**: PostgreSQL 18.0 (including multi-process atomic `queued -> running` exclusivity, cancellation-vs-stale-fail races, migrations `0004`–`0007`), offline Locust & Playwright Chromium E2E, JSON-serializability & retry deduplication of `generate_report_task` / `export_report_task` / `cleanup_report_exports_task` / `cleanup_evidence_task`, concurrent lock skip, session cleanup on failure, and fail-closed `require_distributed_lock=True`.
+- **Unverified (Explicitly Skipped — 7 `@pytest.mark.integration` tests)**: Live Redis (`127.0.0.1:6379`) and Docker Desktop Linux Engine (`dockerDesktopLinuxEngine`) are not running in this environment. Start Redis (e.g., `docker run --rm -p 6379:6379 redis:7-alpine`) and run `pytest -m integration -v` to complete live broker verification.
+
 
 
