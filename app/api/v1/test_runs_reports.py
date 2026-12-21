@@ -1,9 +1,10 @@
 """Test Runs, Results, and Reports endpoints."""
 
-from typing import Literal, Optional
+from io import BytesIO
+from typing import List, Literal, Optional
 import uuid
 from fastapi import APIRouter, Depends, Query, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from app.api.deps import (
     check_idempotent_replay,
@@ -12,6 +13,7 @@ from app.api.deps import (
     get_db_session,
     get_execution_orchestration_service,
     get_idempotency_key,
+    get_report_export_store,
     store_idempotent_result,
 )
 from app.models import User
@@ -21,6 +23,7 @@ from app.schemas.execution_reports import (
     DefectOut,
     PerformanceMetricOut,
     ReportCreateRequest,
+    ReportExportOut,
     ReportIntelligenceOut,
     ReportOut,
     TestResultOut,
@@ -29,7 +32,10 @@ from app.schemas.execution_reports import (
     TestRunResultsOut,
 )
 from app.services.platform_service import ReportService, TestRunService
+from app.services.report_export_service import LocalReportExportStore, ReportExportService
 from app.services.report_intelligence_service import ReportIntelligenceService
+from app.workers.dispatcher import enqueue_async_job
+from app.workers.tasks import export_report_task
 
 router = APIRouter(tags=["Test Runs & Reports"], dependencies=[Depends(enforce_rate_limit)])
 
@@ -231,3 +237,136 @@ def get_report_intelligence(
     rep = ReportService.get_report_or_403(db, report_id, current_user)
     intelligence = ReportIntelligenceService.load_persisted_snapshot(rep)
     return ApiResponse(message="Report intelligence snapshot retrieved successfully", data=intelligence)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4.13: Report Document Export Endpoints (PDF / HTML)
+# ---------------------------------------------------------------------------
+
+def _enqueue_report_export(
+    *,
+    report_id: uuid.UUID,
+    export_format: Literal["pdf", "html"],
+    db: Session,
+    current_user: User,
+    idem_key: Optional[str],
+):
+    scope = f"{current_user.user_id}:POST:/reports/{report_id}/exports/{export_format}"
+    cached = check_idempotent_replay(scope, idem_key)
+    if cached:
+        return JSONResponse(status_code=cached["status_code"], content=cached["body"])
+
+    exp, created_new = ReportExportService.request_export(db, report_id, export_format, current_user)
+    job_id = str(exp.export_id)
+    if created_new:
+        job_id = enqueue_async_job(
+            job_type="report_export",
+            celery_task=export_report_task,
+            resource_id=str(exp.export_id),
+            task_kwargs={
+                "export_id": str(exp.export_id),
+                "report_id": str(report_id),
+                "export_format": export_format,
+            },
+        )
+    data = {
+        "export": ReportExportOut.model_validate(exp).model_dump(mode="json"),
+        "job": JobAcceptedData(
+            job_id=job_id,
+            status=exp.status,
+            resource_id=str(exp.export_id),
+            resource_type="report_export",
+            status_url=f"/api/v1/jobs/{job_id}",
+        ).model_dump(mode="json"),
+    }
+    resp = ApiResponse(
+        message="Report export job accepted" if created_new else "Existing report export reused",
+        data=data,
+    )
+    store_idempotent_result(scope, idem_key, status.HTTP_202_ACCEPTED, resp.model_dump(mode="json"))
+    return resp
+
+
+@router.post(
+    "/reports/{report_id}/exports/pdf",
+    response_model=ApiResponse[dict],
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Request asynchronous PDF export for a report",
+)
+def export_report_pdf(
+    report_id: uuid.UUID,
+    db: Session = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+    idem_key: Optional[str] = Depends(get_idempotency_key),
+):
+    return _enqueue_report_export(
+        report_id=report_id,
+        export_format="pdf",
+        db=db,
+        current_user=current_user,
+        idem_key=idem_key,
+    )
+
+
+@router.post(
+    "/reports/{report_id}/exports/html",
+    response_model=ApiResponse[dict],
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Request asynchronous standalone HTML export for a report",
+)
+def export_report_html(
+    report_id: uuid.UUID,
+    db: Session = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+    idem_key: Optional[str] = Depends(get_idempotency_key),
+):
+    return _enqueue_report_export(
+        report_id=report_id,
+        export_format="html",
+        db=db,
+        current_user=current_user,
+        idem_key=idem_key,
+    )
+
+
+@router.get(
+    "/reports/{report_id}/exports",
+    response_model=ApiResponse[List[ReportExportOut]],
+    summary="List exported PDF/HTML documents for a report",
+)
+def list_report_exports(
+    report_id: uuid.UUID,
+    db: Session = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+):
+    items = ReportExportService.list_by_report_or_403(db, report_id, current_user)
+    return ApiResponse(
+        message="Report exports retrieved successfully",
+        data=[ReportExportOut.model_validate(i) for i in items],
+    )
+
+
+@router.get(
+    "/reports/{report_id}/exports/{export_id}/download",
+    summary="Download a completed private PDF/HTML report export",
+)
+def download_report_export(
+    report_id: uuid.UUID,
+    export_id: uuid.UUID,
+    db: Session = Depends(get_db_session),
+    current_user: User = Depends(get_current_user),
+    export_store: LocalReportExportStore = Depends(get_report_export_store),
+):
+    exp = ReportExportService.get_export_for_download(db, report_id, export_id, current_user)
+    content = export_store.read_export(exp.storage_path)
+    ext = ".pdf" if exp.export_format == "pdf" else ".html"
+    filename = f"report_{report_id.hex[:8]}_{export_id.hex[:8]}{ext}"
+    media_type = exp.mime_type or ("application/pdf" if exp.export_format == "pdf" else "text/html; charset=utf-8")
+    return StreamingResponse(
+        BytesIO(content),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

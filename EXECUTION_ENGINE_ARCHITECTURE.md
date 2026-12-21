@@ -454,5 +454,29 @@ Extended the existing `reports` table with three nullable columns and a uniquene
 - Migration `0005_report_intelligence` upgrade, JSONB column check, downgrade to `0004_evidence_metadata`, and re-upgrade to `head` are verified against an isolated temporary PostgreSQL database (`tests/test_postgresql_report_intelligence_migration.py`).
 - No frontend report viewer or PDF/HTML rendering engine was added in Phase 4.12.
 
+---
+
+## 19. Report Document Generation & Export (Phase 4.13)
+
+### Database Model & Migration (`app/models/ReportExport.py`, `alembic/versions/0006_report_exports.py`)
+Created the `report_exports` table (`export_id`, `report_id` FK `ON DELETE CASCADE`, `export_format` in `pdf`/`html`, `storage_path`, `mime_type`, `file_size_bytes >= 0`, `status` in `queued`/`running`/`completed`/`failed`, `error_category`, `created_at`, `completed_at`, unique `(report_id, export_format)` preventing duplicate exports).
+
+### Document Renderers & Private Storage (`app/services/report_export_service.py`)
+- **PDF Renderer (`render_pdf_report`)**: Built on `reportlab 5.1.3` with multi-page `repeatRows=1` tables, page numbers, UTC timestamps, XML escaping for all dynamic text, and graceful handling of missing/legacy sections.
+- **Standalone HTML Renderer (`render_html_report`)**: Responsive single-file HTML with inline CSS, zero external JS/CDN dependencies, severity badges, and strict `html.escape(..., quote=True)` XSS protection on every dynamic value.
+- **Private Storage (`LocalReportExportStore`)**: Separate root (`storage/report_exports`), server-generated filenames (`<report_hex>/export_<export_hex>.<ext>`), atomic temp-file writes with `os.replace`, path-traversal rejection (`is_relative_to`), configurable `max_bytes` (default `25 MiB`), and cleanup on failure.
+- **Snapshot Integrity**: Reads **only** persisted `Report.intelligence_snapshot` via `ReportIntelligenceService.load_persisted_snapshot()` — never recalculates historical analytics during export.
+
+### API Endpoints & Celery Processing (`app/api/v1/test_runs_reports.py`, `app/workers/tasks.py`)
+- `POST /api/v1/reports/{report_id}/exports/pdf` (`202 Accepted`, idempotent)
+- `POST /api/v1/reports/{report_id}/exports/html` (`202 Accepted`, idempotent)
+- `GET /api/v1/reports/{report_id}/exports`
+- `GET /api/v1/reports/{report_id}/exports/{export_id}/download` (private streaming download with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`; cross-project/IDOR rejected).
+- Asynchronous rendering runs in `export_report_task` (`testpilot.export_report`) with JSON-only arguments and `JobStore` status tracking.
+
+### Known Limitations
+- Export storage uses the local private filesystem backend (ready to be swapped for S3/object storage behind the same interface).
+- No React frontend export viewer was added in Phase 4.13.
+
 
 

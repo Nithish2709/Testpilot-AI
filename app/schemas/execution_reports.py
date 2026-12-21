@@ -223,6 +223,20 @@ class ReportOut(BaseModel):
         return value
 
 
+class ReportExportOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    export_id: uuid.UUID
+    report_id: uuid.UUID
+    export_format: str
+    mime_type: Optional[str] = None
+    file_size_bytes: Optional[int] = None
+    status: str
+    error_category: Optional[str] = None
+    created_at: datetime
+    completed_at: Optional[datetime] = None
+
+
 class EvidenceOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

@@ -584,6 +584,59 @@ def generate_report_task(
             return {"status": "failed"}
 
 
+@celery_app.task(name="testpilot.export_report")
+def export_report_task(
+    job_id: str,
+    export_id: str,
+    report_id: str,
+    export_format: str,
+    session_override: Optional[Session] = None,
+    export_store_override: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Generate a PDF/HTML export artifact asynchronously from persisted report intelligence."""
+    from app.services.report_export_service import (
+        DEFAULT_EXPORT_ROOT_DIR,
+        LocalReportExportStore,
+        ReportExportService,
+    )
+
+    _update_job(job_id, "report_export", "running", resource_id=export_id)
+    store = export_store_override or LocalReportExportStore(root_dir=DEFAULT_EXPORT_ROOT_DIR)
+
+    def _run(db: Session) -> Dict[str, Any]:
+        exp = ReportExportService.execute_export(
+            db,
+            export_id=uuid.UUID(export_id),
+            export_store=store,
+        )
+        payload = {
+            "export_id": str(exp.export_id),
+            "report_id": str(exp.report_id),
+            "export_format": exp.export_format,
+            "mime_type": exp.mime_type,
+            "file_size_bytes": exp.file_size_bytes,
+            "status": exp.status,
+        }
+        _update_job(job_id, "report_export", "completed", resource_id=str(exp.export_id), result=payload)
+        return payload
+
+    if session_override is not None:
+        try:
+            return _run(session_override)
+        except Exception as exc:
+            _update_job(job_id, "report_export", "failed", resource_id=export_id, error=type(exc).__name__)
+            return {"status": "failed", "export_id": export_id, "error_category": type(exc).__name__}
+
+    factory = get_session_factory()
+    with factory() as db:
+        try:
+            return _run(db)
+        except Exception as exc:
+            logger.error("report_export_task_failed", job_id=job_id, export_id=export_id, error=type(exc).__name__)
+            _update_job(job_id, "report_export", "failed", resource_id=export_id, error="Report export failed.")
+            return {"status": "failed", "export_id": export_id, "error_category": type(exc).__name__}
+
+
 @celery_app.task(name="testpilot.cleanup_evidence", bind=True, max_retries=2, default_retry_delay=30)
 def cleanup_evidence_task(
     self,

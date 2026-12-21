@@ -20,6 +20,7 @@ from app.models.DefectTestResult import DefectTestResult
 from app.models.Evidence import Evidence
 from app.models.AgentExecution import AgentExecution
 from app.models.Report import Report
+from app.models.ReportExport import ReportExport
 
 # Alias for Reconciled Architecture Decision 2
 TestConfigurationTemplate = TestConfiguration
@@ -46,4 +47,5 @@ __all__ = [
     "Evidence",
     "AgentExecution",
     "Report",
+    "ReportExport",
 ]

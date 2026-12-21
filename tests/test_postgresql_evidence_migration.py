@@ -373,7 +373,7 @@ def test_pg_alembic_upgrade_head_schema_and_existing_data_preservation():
 
         cur_res = _run_alembic(ephemeral_url, "current")
         assert cur_res.returncode == 0
-        assert "0005_report_intelligence (head)" in cur_res.stdout
+        assert "0006_report_exports (head)" in cur_res.stdout
 
         # 3. Inspect actual PostgreSQL columns, constraints, indexes, and legacy row survival
         conn = psycopg2.connect(**_pg_connect_params(ephemeral_url))

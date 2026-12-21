@@ -34,6 +34,13 @@ def get_evidence_store() -> EvidenceStore:
     return LocalEvidenceStore(root_dir=root)
 
 
+def get_report_export_store():
+    """Provide the private LocalReportExportStore backend (overridable in tests)."""
+    from app.services.report_export_service import DEFAULT_EXPORT_ROOT_DIR, LocalReportExportStore
+
+    return LocalReportExportStore(root_dir=DEFAULT_EXPORT_ROOT_DIR)
+
+
 _orchestration_service_singleton = None
 
 
