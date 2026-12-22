@@ -529,5 +529,45 @@ Extended `report_exports` with nullable `expired_at` (`DateTime(timezone=True)`)
 - **Verified**: PostgreSQL 18.0 (including multi-process atomic `queued -> running` exclusivity, cancellation-vs-stale-fail races, migrations `0004`–`0007`), offline Locust & Playwright Chromium E2E, JSON-serializability & retry deduplication of `generate_report_task` / `export_report_task` / `cleanup_report_exports_task` / `cleanup_evidence_task`, concurrent lock skip, session cleanup on failure, and fail-closed `require_distributed_lock=True`.
 - **Unverified (Explicitly Skipped — 7 `@pytest.mark.integration` tests)**: Live Redis (`127.0.0.1:6379`) and Docker Desktop Linux Engine (`dockerDesktopLinuxEngine`) are not running in this environment. Start Redis (e.g., `docker run --rm -p 6379:6379 redis:7-alpine`) and run `pytest -m integration -v` to complete live broker verification.
 
+---
+
+## 22. Execution Engine Resilience & Capacity Validation (Phase 4.16)
+
+### Live Redis & Celery Resolution (Phase 4.15.1)
+- Upgraded `redis` from `5.3.1` to `6.4.0` (`requirements.txt`: `redis>=6.1.0`) to satisfy `celery==5.7.0`/`kombu==5.7.0`.
+- Added `include=["app.workers.tasks"]` in `app/workers/celery_app.py` so standalone Celery workers register all TestPilot tasks.
+- All **7 `@pytest.mark.integration` tests** (live Redis multi-process locks, atomic `claim_active_job`, Lua ownership, cross-process cancellation signals, cleanup locks, and two-worker Celery broker JSON delivery) **PASSED** (`7 passed, 0 skipped`).
+
+### Benchmark Environment (`benchmarks/run_capacity_benchmarks.py`)
+- **Host**: Windows 11 (`10.0.26300`), `8` logical CPUs, Python `3.12.0`, Locust `2.48.0`, Playwright Chromium headless.
+- **Workloads**: Strictly offline harnesses (`tests/locust_test_harness.py` with `5 ms` simulated delay; `tests/playwright_test_harness.py`). Zero external/public network traffic.
+
+### Measured Offline Locust Capacity (2s duration per tier)
+| Virtual Users | Total Requests | Failed | RPS | Avg Latency (ms) | Max Latency (ms) | Wall Time (s) | Forced Term |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 10 | 365 | 0 | 96.71 | 14.56 | 82.50 | 17.91 | No |
+| 25 | 951 | 0 | 306.33 | 18.04 | 1,092.89 | 16.73 | No |
+| 50 | 1,696 | 0 | 556.36 | 30.13 | 1,018.33 | 14.49 | No |
+| 100 | 2,953 | 0 | 1,000.08 | 27.56 | 887.06 | 12.70 | No |
+| 250 | 3,211 | 0 | 975.72 | 106.00 | 1,110.33 | 12.98 | No |
+
+*Observed bottleneck*: Single-process gevent worker throughput peaks around `1,000 RPS` at `100 VUs`; at `250 VUs` RPS plateaus (`975.72`) and average latency rises `3.8x` (`27.56 → 106.00 ms`). `500 VUs` was **not benchmarked** and is **not claimed as supported** on a single process.
+
+### Measured Offline Playwright Chromium Lifecycle
+| Contexts | Steps Executed | Screenshots | Wall Time (s) | Forced Term |
+| --- | --- | --- | --- | --- |
+| 1 | 5 | 1 | 6.67 | No |
+| 3 | 15 | 3 | 8.22 | No |
+
+### Sustained Execution (3 Consecutive 25-VU Offline Locust Runs)
+- Iteration 1: `947 reqs`, `313.82 RPS`, avg `22.36 ms`, wall `12.25 s`, 0 failures.
+- Iteration 2: `975 reqs`, `313.27 RPS`, avg `18.49 ms`, wall `12.29 s`, 0 failures.
+- Iteration 3: `955 reqs`, `331.84 RPS`, avg `22.82 ms`, wall `12.11 s`, 0 failures.
+
+### Remaining Limitations & Risks
+- Real-network HTTP latency and real target-app load are not represented by the offline in-memory adapter.
+- P95/P99 latency percentiles are not yet emitted by `locust_worker.py` (avg/min/max and throughput are measured).
+- Shared global Python environment carries a `redis` version conflict with an unrelated package (`pds-sentinel-ai 0.1.0` expects `redis<6.0.0`); use isolated virtualenvs per project.
+
 
 
