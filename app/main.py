@@ -10,6 +10,7 @@ from app.api.v1 import (
     jobs_admin,
     projects,
     requirements_personas_workflows,
+    security_authorizations,
     test_runs_reports,
 )
 from app.core.config import get_settings
@@ -31,6 +32,7 @@ def create_app() -> FastAPI:
         {"name": "Test Runs & Reports", "description": "Asynchronous test run orchestration, immutable config snapshots, cancellation, results, and reports."},
         {"name": "Evidence", "description": "Secure retrieval of persisted browser evidence metadata and stored screenshot/DOM artifacts."},
         {"name": "Analytics", "description": "Deterministic execution summary, workflow/endpoint analytics, and bottleneck detection."},
+        {"name": "Security Authorizations", "description": "Explicit, scope-bound target authorization and safety controls for security assessments."},
         {"name": "Jobs & System Health", "description": "Background job tracking, API health, and Admin AI Gateway provider telemetry."},
     ]
 
@@ -71,6 +73,7 @@ def create_app() -> FastAPI:
     api_v1.include_router(test_runs_reports.router)
     api_v1.include_router(evidence.router)
     api_v1.include_router(analytics.router)
+    api_v1.include_router(security_authorizations.router)
     api_v1.include_router(jobs_admin.router)
 
     application.include_router(api_v1)
