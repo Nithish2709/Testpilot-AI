@@ -188,3 +188,45 @@ Implemented components:
 - **Celery Integration:** `execute_security_assessment_task` (`testpilot.execute_security_assessment`) in `app/workers/tasks.py` (JSON-only args, atomic claim, authorization revalidation before execution, concurrency slot ownership, `JobStore` sync; lifecycle shell only — no vulnerability scanners yet).
 - **API Router:** `app/api/v1/security_assessments.py` (`POST/GET /projects/{project_id}/security-assessments`, `GET /security-assessments/{assessment_id}`, `GET /security-assessments/{assessment_id}/status`, `POST /security-assessments/{assessment_id}/cancel`).
 - **State Transition Diagram:** `queued -> running -> (completed | failed | cancelled)`, `queued -> (failed | cancelled)`. Terminal states (`completed`, `failed`, `cancelled`) are immutable.
+
+---
+
+## 12. Phase 5.4 Implementation Status — Security Check Framework & Execution Contracts
+
+Implemented under `app/execution/security/` (no vulnerability checks, no `SecurityFinding` model, no DB migration, no external scans):
+
+- **Contracts (`contracts.py`):** Pydantic v2 models for `SecurityCheckCategory`, `SecurityCheckStatus` (`passed`, `failed`, `inconclusive`, `error`, `skipped`, `requires_human_verification`), `SecurityCheckSeverity`, `SecurityCheckConfidence`, `SecurityCheckRiskLevel`, `SecurityCheckMode`, `SecurityCheckCapability`, `SecurityEvidenceReference` (safe relative refs + secret redaction), `SecurityCheckSpec`, `SecurityCheckContext` (least-privilege, no raw credentials/DB/HTTPX client), `SecurityCheckRequest`, `SecurityCheckResult`, and `SecurityCheckExecutionSummary`.
+- **Normalization (`normalize_security_check_result`):** Enforces spec-authoritative `check_id`/`version`/`category`, secret redaction across text/error/metadata fields, clears `severity` for `passed`/`skipped`, preserves `requires_human_verification`, and downgrades `confirmed` confidence on `inconclusive` outcomes to `tentative`.
+- **Abstract Interface (`base.py`):** Provider-independent `SecurityCheck` ABC exposing `spec`, `validate_config()`, `execute(context, http_client, cancel_event)`, `cancel()`, and `normalize_result()`.
+- **Deterministic Registry (`registry.py`):** `SecurityCheckRegistry` supports explicit registration only (no auto-discovery / dynamic module loading), duplicate rejection, ID/category lookup, and sorted deterministic resolution.
+- **Execution Manager (`manager.py`):** `SecurityExecutionManager` performs pre-flight authorization validation, capability/permission/`allow_destructive` gating, per-check config validation, bounded concurrency (`ThreadPoolExecutor`), per-check timeout polling, per-check and global request budgets, cross-check cancellation propagation, failure isolation, and deterministic result ordering.
+- **Safety-Enforced HTTP Abstraction (`http_client.py`):** `SafeSecurityHttpClient` wraps an abstract `SecurityHttpTransport` (never exposing raw `httpx.Client` to checks). Every request and every redirect hop (`max_redirects=5`) passes through the injected `OutboundAuthValidator` (`TargetAuthorizationService.validate_outbound_request`), enforcing approved host/port/path/scheme, SSRF checks, RPS limits, destructive-method blocking, request/response size caps, bounded timeouts, cancellation, and sensitive header/body redaction.
+  - *Known limitation:* Application-layer URL/DNS validation alone cannot prevent DNS rebinding or kernel-level egress bypasses; production workers still require a restricted network egress proxy/firewall.
+
+### Execution Sequence Diagram
+
+```mermaid
+sequenceDiagram
+    participant Caller as Caller / Celery Task
+    participant Mgr as SecurityExecutionManager
+    participant Reg as SecurityCheckRegistry
+    participant Auth as OutboundAuthValidator
+    participant Check as SecurityCheck
+    participant Http as SafeSecurityHttpClient
+
+    Caller->>Mgr: execute(SecurityCheckRequest, cancel_event)
+    Mgr->>Auth: pre-flight validate(target_base_url)
+    Mgr->>Reg: resolve(check_ids, categories)
+    Reg-->>Mgr: deterministically ordered checks
+    Mgr->>Check: validate_config(per_check_config)
+    loop Bounded Concurrency Pool
+        Mgr->>Check: execute(context, http_client, local_cancel)
+        Check->>Http: get(url)
+        Http->>Auth: validate(url, is_redirect=false/true)
+        Auth-->>Http: allow / deny
+        Http-->>Check: SafeHttpResponse (redacted, bounded)
+        Check-->>Mgr: raw SecurityCheckResult
+        Mgr->>Mgr: normalize_result (redact + invariants)
+    end
+    Mgr-->>Caller: SecurityCheckExecutionSummary (ordered results)
+```
