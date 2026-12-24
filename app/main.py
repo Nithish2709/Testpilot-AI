@@ -10,6 +10,7 @@ from app.api.v1 import (
     jobs_admin,
     projects,
     requirements_personas_workflows,
+    security_assessments,
     security_authorizations,
     test_runs_reports,
 )
@@ -33,6 +34,7 @@ def create_app() -> FastAPI:
         {"name": "Evidence", "description": "Secure retrieval of persisted browser evidence metadata and stored screenshot/DOM artifacts."},
         {"name": "Analytics", "description": "Deterministic execution summary, workflow/endpoint analytics, and bottleneck detection."},
         {"name": "Security Authorizations", "description": "Explicit, scope-bound target authorization and safety controls for security assessments."},
+        {"name": "Security Assessments", "description": "Authorized security assessment lifecycle linked 1:1 with TestRun."},
         {"name": "Jobs & System Health", "description": "Background job tracking, API health, and Admin AI Gateway provider telemetry."},
     ]
 
@@ -74,6 +76,7 @@ def create_app() -> FastAPI:
     api_v1.include_router(evidence.router)
     api_v1.include_router(analytics.router)
     api_v1.include_router(security_authorizations.router)
+    api_v1.include_router(security_assessments.router)
     api_v1.include_router(jobs_admin.router)
 
     application.include_router(api_v1)

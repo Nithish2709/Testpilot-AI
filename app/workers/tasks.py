@@ -745,6 +745,128 @@ def cleanup_report_exports_task(
             cache.release_lock(lock_key, lock_token)
 
 
+@celery_app.task(name="testpilot.execute_security_assessment", bind=True, max_retries=2, default_retry_delay=10)
+def execute_security_assessment_task(
+    self,
+    job_id: str,
+    assessment_id: str,
+    correlation_id: Optional[str] = None,
+    session_override: Optional[Session] = None,
+    require_distributed_controls: bool = False,
+) -> Dict[str, Any]:
+    """
+    Execute the SecurityAssessment lifecycle shell (Phase 5.3 — no vulnerability scanners yet).
+
+    Enforces atomic claim, active TargetAuthorization revalidation, concurrency slot ownership,
+    cross-process cancellation signal checking, and clean JobStore synchronization.
+    """
+    from app.models import SecurityAssessment
+    from app.services.security_assessment_service import SecurityAssessmentService
+    from app.services.target_authorization_service import TargetAuthorizationService
+
+    eff_corr = correlation_id or job_id
+    corr_token = correlation_id_ctx.set(eff_corr)
+    owns_session = session_override is None
+    db: Optional[Session] = None
+    slot_handle: Optional[str] = None
+    cache = get_cache_backend()
+    try:
+        try:
+            a_uuid = uuid.UUID(str(assessment_id))
+        except (ValueError, TypeError):
+            payload = {"job_id": job_id, "assessment_id": str(assessment_id), "status": "failed", "error_category": "invalid_request"}
+            _update_job(job_id, "security_assessment", "failed", resource_id=str(assessment_id), result=payload, error="Invalid assessment_id.")
+            job_store.clear_active_job("security_assessment", str(assessment_id), job_id)
+            return payload
+
+        db = session_override if session_override is not None else get_session_factory()()
+        existing = db.get(SecurityAssessment, a_uuid)
+        if existing is None:
+            payload = {"job_id": job_id, "assessment_id": assessment_id, "status": "failed", "error_category": "assessment_not_found"}
+            _update_job(job_id, "security_assessment", "failed", resource_id=assessment_id, result=payload, error="Assessment not found.")
+            job_store.clear_active_job("security_assessment", assessment_id, job_id)
+            return payload
+
+        if existing.status in ("completed", "failed", "cancelled"):
+            payload = {"job_id": job_id, "assessment_id": assessment_id, "status": existing.status, "skipped_reason": "already_terminal"}
+            _update_job(job_id, "security_assessment", existing.status, resource_id=assessment_id, result=payload)
+            job_store.clear_active_job("security_assessment", assessment_id, job_id)
+            return payload
+
+        # Atomic queued -> running claim prevents duplicate concurrent execution
+        claimed = SecurityAssessmentService.claim_for_execution(db, a_uuid)
+        if claimed is None:
+            return {"job_id": job_id, "assessment_id": assessment_id, "status": "running", "skipped_reason": "already_claimed"}
+
+        _update_job(job_id, "security_assessment", "running", resource_id=assessment_id)
+
+        # Revalidate authorization before any assessment execution
+        try:
+            auth = TargetAuthorizationService.validate_active_authorization(
+                db,
+                authorization_id=claimed.authorization_id,
+                project_id=claimed.project_id,
+                actor_id="celery:security_assessment",
+            )
+            slot_handle = TargetAuthorizationService.acquire_concurrency_slot(
+                auth,
+                worker_id=job_id,
+                ttl_seconds=300,
+                require_distributed_controls=require_distributed_controls,
+                cache=cache,
+            )
+        except AppError as exc:
+            SecurityAssessmentService.fail_assessment(
+                db, a_uuid, failure_category=exc.code.lower(), failure_detail=exc.message
+            )
+            payload = {"job_id": job_id, "assessment_id": assessment_id, "status": "failed", "error_category": exc.code.lower()}
+            _update_job(job_id, "security_assessment", "failed", resource_id=assessment_id, result=payload, error=exc.message)
+            job_store.clear_active_job("security_assessment", assessment_id, job_id)
+            return payload
+
+        # Observe cross-process cancellation signal before completing lifecycle shell
+        if cache.is_cancellation_requested(str(claimed.test_run_id)):
+            db.refresh(claimed)
+            final_status = "cancelled" if claimed.status == "cancelled" else "cancelled"
+            payload = {"job_id": job_id, "assessment_id": assessment_id, "status": final_status, "error_category": "cancelled"}
+            _update_job(job_id, "security_assessment", final_status, resource_id=assessment_id, result=payload)
+            job_store.clear_active_job("security_assessment", assessment_id, job_id)
+            return payload
+
+        # Phase 5.3 lifecycle shell completes cleanly without executing vulnerability scanners
+        SecurityAssessmentService.complete_assessment(db, a_uuid)
+        payload = {
+            "job_id": job_id,
+            "assessment_id": assessment_id,
+            "test_run_id": str(claimed.test_run_id),
+            "status": "completed",
+            "mode": "lifecycle_shell",
+        }
+        _update_job(job_id, "security_assessment", "completed", resource_id=assessment_id, result=payload)
+        job_store.clear_active_job("security_assessment", assessment_id, job_id)
+        return payload
+    except Exception as exc:
+        if db is not None:
+            try:
+                db.rollback()
+                SecurityAssessmentService.fail_assessment(db, uuid.UUID(str(assessment_id)), failure_category="worker_exception", failure_detail=type(exc).__name__)
+            except Exception:
+                pass
+        payload = {"job_id": job_id, "assessment_id": str(assessment_id), "status": "failed", "error_category": "worker_exception"}
+        _update_job(job_id, "security_assessment", "failed", resource_id=str(assessment_id), result=payload, error="Security assessment failed.")
+        job_store.clear_active_job("security_assessment", str(assessment_id), job_id)
+        return payload
+    finally:
+        if slot_handle is not None:
+            TargetAuthorizationService.release_concurrency_slot(slot_handle, cache=cache)
+        if db is not None and owns_session:
+            try:
+                db.close()
+            except Exception:
+                pass
+        correlation_id_ctx.reset(corr_token)
+
+
 @celery_app.task(name="testpilot.cleanup_evidence", bind=True, max_retries=2, default_retry_delay=30)
 def cleanup_evidence_task(
     self,

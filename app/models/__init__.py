@@ -22,6 +22,7 @@ from app.models.AgentExecution import AgentExecution
 from app.models.Report import Report
 from app.models.ReportExport import ReportExport
 from app.models.TargetAuthorization import TargetAuthorization
+from app.models.SecurityAssessment import SecurityAssessment
 
 # Alias for Reconciled Architecture Decision 2
 TestConfigurationTemplate = TestConfiguration
@@ -50,4 +51,5 @@ __all__ = [
     "Report",
     "ReportExport",
     "TargetAuthorization",
+    "SecurityAssessment",
 ]

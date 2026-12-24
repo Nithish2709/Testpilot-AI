@@ -176,3 +176,15 @@ Implemented components:
 - **Enforcement Service:** `app/services/target_authorization_service.py` (active/expiry/revocation checks, project match, domain/port/path/redirect allowlists, SSRF via `validate_target_url()`, per-authorization RPS limit, ownership-aware concurrency slots, fail-closed on Redis outage, secret-redacted audit trail).
 - **API Router:** `app/api/v1/security_authorizations.py` (`POST/GET /projects/{project_id}/security-authorizations`, `GET /security-authorizations/{authorization_id}`, `POST /security-authorizations/{authorization_id}/revoke`).
 - **Scope Boundary:** No `SecurityAssessment`, `SecurityFinding`, vulnerability checks, or OWASP ZAP integration implemented yet.
+
+---
+
+## 11. Phase 5.3 Implementation Status — SecurityAssessment Lifecycle & Integration
+
+Implemented components:
+- **Model & Migration:** `app/models/SecurityAssessment.py`, `alembic/versions/0009_security_assessments.py` (1:1 unique link to `test_runs`, `RESTRICT` FK to `target_authorizations`, frozen `config_snapshot` & `scope_snapshot`, `schema_version="1.0"`, timestamps, failure metadata).
+- **Schemas:** `app/schemas/security_assessment.py` (`SecurityAssessmentCreate`, `SecurityAssessmentOut`, `SecurityAssessmentStatusOut`).
+- **Lifecycle Service:** `app/services/security_assessment_service.py` (subset-of-authorization validation, atomic conditional SQL `queued -> running -> completed/failed/cancelled`, idempotent cancel publishing Phase 4.7 Redis cancellation signals).
+- **Celery Integration:** `execute_security_assessment_task` (`testpilot.execute_security_assessment`) in `app/workers/tasks.py` (JSON-only args, atomic claim, authorization revalidation before execution, concurrency slot ownership, `JobStore` sync; lifecycle shell only — no vulnerability scanners yet).
+- **API Router:** `app/api/v1/security_assessments.py` (`POST/GET /projects/{project_id}/security-assessments`, `GET /security-assessments/{assessment_id}`, `GET /security-assessments/{assessment_id}/status`, `POST /security-assessments/{assessment_id}/cancel`).
+- **State Transition Diagram:** `queued -> running -> (completed | failed | cancelled)`, `queued -> (failed | cancelled)`. Terminal states (`completed`, `failed`, `cancelled`) are immutable.
