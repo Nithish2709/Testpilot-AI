@@ -26,7 +26,5 @@ for t in tables:
     print(f"  - {t}")
 
 print(f"\nTotal tables created: {len(tables)} of 17 expected.")
-
-# Clean up
 Base.metadata.drop_all(engine)
 print("Tables dropped successfully.")
